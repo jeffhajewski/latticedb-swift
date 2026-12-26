@@ -1,0 +1,603 @@
+import Foundation
+
+public typealias NodeID = UInt64
+public typealias EdgeID = UInt64
+
+/// Dynamically-typed property value stored on nodes, edges, query parameters, and result cells.
+public enum PropertyValue: Sendable, Equatable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case float(Double)
+    case string(String)
+    case bytes(Data)
+    case vector([Float])
+    case list([PropertyValue])
+    case map([String: PropertyValue])
+
+    public var boolValue: Bool? {
+        if case let .bool(v) = self { return v }
+        return nil
+    }
+
+    public var intValue: Int64? {
+        if case let .int(v) = self { return v }
+        return nil
+    }
+
+    public var doubleValue: Double? {
+        switch self {
+        case let .float(v): return v
+        case let .int(v): return Double(v)
+        default: return nil
+        }
+    }
+
+    public var stringValue: String? {
+        if case let .string(v) = self { return v }
+        return nil
+    }
+
+    public var bytesValue: Data? {
+        if case let .bytes(v) = self { return v }
+        return nil
+    }
+
+    public var vectorValue: [Float]? {
+        if case let .vector(v) = self { return v }
+        return nil
+    }
+
+    public var listValue: [PropertyValue]? {
+        if case let .list(v) = self { return v }
+        return nil
+    }
+
+    public var mapValue: [String: PropertyValue]? {
+        if case let .map(v) = self { return v }
+        return nil
+    }
+}
+
+extension PropertyValue: ExpressibleByNilLiteral {
+    public init(nilLiteral: ()) { self = .null }
+}
+
+extension PropertyValue: ExpressibleByBooleanLiteral {
+    public init(booleanLiteral value: Bool) { self = .bool(value) }
+}
+
+extension PropertyValue: ExpressibleByIntegerLiteral {
+    public init(integerLiteral value: Int64) { self = .int(value) }
+}
+
+extension PropertyValue: ExpressibleByFloatLiteral {
+    public init(floatLiteral value: Double) { self = .float(value) }
+}
+
+extension PropertyValue: ExpressibleByStringLiteral {
+    public init(stringLiteral value: String) { self = .string(value) }
+}
+
+extension PropertyValue: ExpressibleByArrayLiteral {
+    public init(arrayLiteral elements: PropertyValue...) { self = .list(elements) }
+}
+
+extension PropertyValue: ExpressibleByDictionaryLiteral {
+    public init(dictionaryLiteral elements: (String, PropertyValue)...) {
+        var dict: [String: PropertyValue] = [:]
+        for (k, v) in elements { dict[k] = v }
+        self = .map(dict)
+    }
+}
+
+/// Commit durability policy.
+public enum SyncMode: UInt8, Sendable, Equatable {
+    case `default` = 0
+    case full = 1
+    case normal = 2
+}
+
+/// Vector similarity distance metric.
+public enum VectorMetric: UInt8, Sendable, Equatable {
+    case `default` = 0
+    case cosine = 1
+    case euclidean = 2
+    case dotProduct = 3
+}
+
+/// Built-in changefeed (`__lattice_changes`) retention policy.
+public enum ChangefeedRetention: Sendable, Equatable {
+    case `default`
+    case all
+    case last(UInt64)
+    case ageMilliseconds(UInt64)
+    case off
+
+    var rawPair: (UInt8, UInt64) {
+        switch self {
+        case .default: return (0, 0)
+        case .all: return (1, 0)
+        case let .last(count): return (2, count)
+        case let .ageMilliseconds(ms): return (3, ms)
+        case .off: return (4, 0)
+        }
+    }
+}
+
+/// Options for opening or deserializing a LatticeDB database.
+public struct OpenOptions: Sendable, Equatable {
+    public var create: Bool
+    public var readOnly: Bool
+    public var cacheSizeMB: UInt32
+    public var pageSize: UInt32
+    public var enableVectors: Bool
+    public var vectorDimensions: UInt16
+    public var enableWAL: Bool
+    public var enableAdjacencyCache: Bool
+    public var lock: Bool
+    public var syncMode: SyncMode
+    public var fullFsync: Bool?
+    public var vectorMetric: VectorMetric
+    public var vectorM: UInt16
+    public var vectorEfConstruction: UInt16
+    public var changefeedRetention: ChangefeedRetention
+
+    public init(
+        create: Bool = false,
+        readOnly: Bool = false,
+        cacheSizeMB: UInt32 = 100,
+        pageSize: UInt32 = 4096,
+        enableVectors: Bool = false,
+        vectorDimensions: UInt16 = 128,
+        enableWAL: Bool = true,
+        enableAdjacencyCache: Bool = false,
+        lock: Bool = true,
+        syncMode: SyncMode = .default,
+        fullFsync: Bool? = nil,
+        vectorMetric: VectorMetric = .default,
+        vectorM: UInt16 = 0,
+        vectorEfConstruction: UInt16 = 0,
+        changefeedRetention: ChangefeedRetention = .default
+    ) {
+        self.create = create
+        self.readOnly = readOnly
+        self.cacheSizeMB = cacheSizeMB
+        self.pageSize = pageSize
+        self.enableVectors = enableVectors
+        self.vectorDimensions = vectorDimensions
+        self.enableWAL = enableWAL
+        self.enableAdjacencyCache = enableAdjacencyCache
+        self.lock = lock
+        self.syncMode = syncMode
+        self.fullFsync = fullFsync
+        self.vectorMetric = vectorMetric
+        self.vectorM = vectorM
+        self.vectorEfConstruction = vectorEfConstruction
+        self.changefeedRetention = changefeedRetention
+    }
+}
+
+/// A hydrated graph node.
+public struct Node: Sendable, Equatable {
+    public let id: NodeID
+    public var labels: [String]
+    public var properties: [String: PropertyValue]
+
+    public init(id: NodeID, labels: [String] = [], properties: [String: PropertyValue] = [:]) {
+        self.id = id
+        self.labels = labels
+        self.properties = properties
+    }
+}
+
+/// A hydrated graph relationship.
+public struct Edge: Sendable, Equatable {
+    public let id: EdgeID
+    public let sourceID: NodeID
+    public let targetID: NodeID
+    public let type: String
+    public var properties: [String: PropertyValue]
+
+    public init(
+        id: EdgeID,
+        sourceID: NodeID,
+        targetID: NodeID,
+        type: String,
+        properties: [String: PropertyValue] = [:]
+    ) {
+        self.id = id
+        self.sourceID = sourceID
+        self.targetID = targetID
+        self.type = type
+        self.properties = properties
+    }
+}
+
+/// Materialized result of a Cypher query.
+public struct QueryResult: Sendable, Equatable, Sequence {
+    public let columns: [String]
+    public let rows: [[String: PropertyValue]]
+
+    public init(columns: [String], rows: [[String: PropertyValue]]) {
+        self.columns = columns
+        self.rows = rows
+    }
+
+    public var count: Int { rows.count }
+    public var isEmpty: Bool { rows.isEmpty }
+
+    public func makeIterator() -> IndexingIterator<[[String: PropertyValue]]> {
+        rows.makeIterator()
+    }
+}
+
+/// Vector k-NN search hit.
+public struct VectorSearchResult: Sendable, Equatable {
+    public let nodeID: NodeID
+    public let distance: Float
+}
+
+/// Full-text BM25 / fuzzy search hit.
+public struct FTSSearchResult: Sendable, Equatable {
+    public let nodeID: NodeID
+    public let score: Float
+}
+
+/// Durable stream record.
+public struct StreamRecord: Sendable, Equatable {
+    public let sequence: UInt64
+    public let kind: String
+    public let payload: PropertyValue
+}
+
+/// Changefeed retention and sequence window status.
+public struct ChangefeedStatus: Sendable, Equatable {
+    public let retention: String
+    public let oldestSequence: UInt64?
+    public let lastSequence: UInt64
+}
+
+/// WAL checkpoint mode.
+public enum CheckpointMode: Int32, Sendable, Equatable {
+    case passive = 0
+    case full = 1
+    case truncate = 2
+}
+
+/// WAL checkpoint execution statistics.
+public struct CheckpointStats: Sendable, Equatable {
+    public let pagesFlushed: UInt32
+    public let durationNanoseconds: UInt64
+    public let checkpointLSN: UInt64
+    public let walTruncated: Bool
+}
+
+/// Online hot backup execution statistics.
+public struct BackupStats: Sendable, Equatable {
+    public let bytesCopied: UInt64
+    public let pagesCopied: UInt32
+    public let pagesFlushed: UInt32
+    public let durationNanoseconds: UInt64
+}
+
+/// Summary of mutations applied by `Database.mergeFork(_:)` or reported by `Database.diff(from:)`.
+public struct MergeStats: Codable, Sendable, Equatable {
+    public let nodesAdded: UInt64
+    public let nodesModified: UInt64
+    public let nodesDeleted: UInt64
+    public let edgesAdded: UInt64
+    public let edgesModified: UInt64
+    public let edgesDeleted: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case nodesAdded = "nodes_added"
+        case nodesModified = "nodes_modified"
+        case nodesDeleted = "nodes_deleted"
+        case edgesAdded = "edges_added"
+        case edgesModified = "edges_modified"
+        case edgesDeleted = "edges_deleted"
+    }
+}
+
+/// Structured graph delta between a branch/fork database and a base database.
+public struct GraphDiff: Sendable, Equatable {
+    public let isEmpty: Bool
+    public let summary: MergeStats
+    public let raw: [String: PropertyValue]
+}
+
+/// Seed node with optional personalization weight for Personalized PageRank.
+public struct PPRSeed: Sendable, Equatable {
+    public let nodeID: NodeID
+    public let weight: Double
+
+    public init(nodeID: NodeID, weight: Double = 1.0) {
+        self.nodeID = nodeID
+        self.weight = weight
+    }
+}
+
+/// Options for Forward-Push Local Personalized PageRank.
+public struct PPROptions: Sendable, Equatable {
+    public var damping: Double
+    public var epsilon: Double
+    public var maxHops: UInt16
+    public var maxResults: UInt32
+    public var penalizeHubs: Bool
+
+    public init(
+        damping: Double = 0.85,
+        epsilon: Double = 1e-4,
+        maxHops: UInt16 = 3,
+        maxResults: UInt32 = 50,
+        penalizeHubs: Bool = false
+    ) {
+        self.damping = damping
+        self.epsilon = epsilon
+        self.maxHops = maxHops
+        self.maxResults = maxResults
+        self.penalizeHubs = penalizeHubs
+    }
+}
+
+/// Ranked node produced by Forward-Push Local Personalized PageRank.
+public struct PPRNode: Sendable, Equatable {
+    public let nodeID: NodeID
+    public let score: Double
+    public let hop: UInt16
+    public let isSeed: Bool
+}
+
+/// Options for one-call hybrid BM25 + HNSW Vector + RRF + Local PPR GraphRAG context retrieval.
+public struct ContextOptions: Sendable, Equatable {
+    public var query: String?
+    public var queryVector: [Float]?
+    public var seeds: [NodeID]
+    public var ftsLabel: String?
+    public var ftsProperty: String?
+    public var vectorLabel: String?
+    public var vectorProperty: String?
+    public var useHashEmbed: Bool
+    public var damping: Double
+    public var epsilon: Double
+    public var maxHops: UInt16
+    public var maxNodes: UInt32
+    public var maxTokens: UInt32
+    public var penalizeHubs: Bool
+    public var activeOnly: Bool
+    public var asOfMilliseconds: Int64?
+
+    public init(
+        query: String? = nil,
+        queryVector: [Float]? = nil,
+        seeds: [NodeID] = [],
+        ftsLabel: String? = nil,
+        ftsProperty: String? = nil,
+        vectorLabel: String? = nil,
+        vectorProperty: String? = nil,
+        useHashEmbed: Bool = false,
+        damping: Double = 0.85,
+        epsilon: Double = 1e-4,
+        maxHops: UInt16 = 2,
+        maxNodes: UInt32 = 25,
+        maxTokens: UInt32 = 2000,
+        penalizeHubs: Bool = true,
+        activeOnly: Bool = false,
+        asOfMilliseconds: Int64? = nil
+    ) {
+        self.query = query
+        self.queryVector = queryVector
+        self.seeds = seeds
+        self.ftsLabel = ftsLabel
+        self.ftsProperty = ftsProperty
+        self.vectorLabel = vectorLabel
+        self.vectorProperty = vectorProperty
+        self.useHashEmbed = useHashEmbed
+        self.damping = damping
+        self.epsilon = epsilon
+        self.maxHops = maxHops
+        self.maxNodes = maxNodes
+        self.maxTokens = maxTokens
+        self.penalizeHubs = penalizeHubs
+        self.activeOnly = activeOnly
+        self.asOfMilliseconds = asOfMilliseconds
+    }
+}
+
+/// Hydrated entity returned inside a GraphRAG `ContextResult`.
+public struct ContextNode: Sendable, Equatable {
+    public let id: NodeID
+    public let score: Double
+    public let hop: UInt16
+    public let isSeed: Bool
+    public let labels: [String]
+    public let properties: [String: PropertyValue]
+}
+
+/// Induced connecting relationship returned inside a GraphRAG `ContextResult`.
+public struct ContextEdge: Sendable, Equatable {
+    public let id: EdgeID
+    public let sourceID: NodeID
+    public let targetID: NodeID
+    public let type: String
+    public let properties: [String: PropertyValue]
+}
+
+/// Token-budgeted GraphRAG subgraph context.
+public struct ContextResult: Sendable, Equatable {
+    public let nodes: [ContextNode]
+    public let edges: [ContextEdge]
+    public let text: String
+    public let estimatedTokens: UInt32
+    public let truncated: Bool
+}
+
+/// Microsecond latency histogram summary inside `DatabaseMetrics`.
+public struct LatencyHistogramMetrics: Codable, Sendable, Equatable {
+    public let count: UInt64
+    public let sumUs: Double
+    public let avgUs: Double
+    public let p50Us: Double
+    public let p95Us: Double
+    public let p99Us: Double
+    public let maxUs: Double
+
+    enum CodingKeys: String, CodingKey {
+        case count
+        case sumUs = "sum_us"
+        case avgUs = "avg_us"
+        case p50Us = "p50_us"
+        case p95Us = "p95_us"
+        case p99Us = "p99_us"
+        case maxUs = "max_us"
+    }
+}
+
+/// Entry captured in the bounded Slow-Query Flight Recorder.
+public struct SlowQueryEntry: Codable, Sendable, Equatable {
+    public let id: UInt64
+    public let timestampMs: Int64
+    public let durationUs: Double
+    public let rowsReturned: UInt64
+    public let cacheHit: Bool
+    public let writes: Bool
+    public let failed: Bool
+    public let errorStage: String
+    public let cypher: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case timestampMs = "timestamp_ms"
+        case durationUs = "duration_us"
+        case rowsReturned = "rows_returned"
+        case cacheHit = "cache_hit"
+        case writes
+        case failed
+        case errorStage = "error_stage"
+        case cypher
+    }
+}
+
+/// Durable stream consumer lag entry inside `DatabaseMetrics`.
+public struct StreamConsumerLag: Codable, Sendable, Equatable {
+    public let stream: String
+    public let consumer: String
+    public let offset: UInt64
+    public let lastSequence: UInt64
+    public let lag: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case stream
+        case consumer
+        case offset
+        case lastSequence = "last_sequence"
+        case lag
+    }
+}
+
+/// Structured observability snapshot returned by `Database.metrics()`.
+public struct DatabaseMetrics: Codable, Sendable, Equatable {
+    public struct GraphMetrics: Codable, Sendable, Equatable {
+        public let nodes: UInt64
+        public let edges: UInt64
+    }
+
+    public struct QueryMetrics: Codable, Sendable, Equatable {
+        public let total: UInt64
+        public let readTotal: UInt64
+        public let writeTotal: UInt64
+        public let failedTotal: UInt64
+        public let preparedTotal: UInt64
+        public let slowTotal: UInt64
+        public let slowThresholdUs: UInt64
+        public let cacheEntries: UInt32
+        public let cacheHitsTotal: UInt64
+        public let cacheMissesTotal: UInt64
+        public let vectorIndexes: UInt64
+        public let vectorSearchesTotal: UInt64
+        public let ftsSearchesTotal: UInt64
+        public let pprRunsTotal: UInt64
+        public let contextRetrievalsTotal: UInt64
+
+        enum CodingKeys: String, CodingKey {
+            case total
+            case readTotal = "read_total"
+            case writeTotal = "write_total"
+            case failedTotal = "failed_total"
+            case preparedTotal = "prepared_total"
+            case slowTotal = "slow_total"
+            case slowThresholdUs = "slow_threshold_us"
+            case cacheEntries = "cache_entries"
+            case cacheHitsTotal = "cache_hits_total"
+            case cacheMissesTotal = "cache_misses_total"
+            case vectorIndexes = "vector_indexes"
+            case vectorSearchesTotal = "vector_searches_total"
+            case ftsSearchesTotal = "fts_searches_total"
+            case pprRunsTotal = "ppr_runs_total"
+            case contextRetrievalsTotal = "context_retrievals_total"
+        }
+    }
+
+    public struct Latencies: Codable, Sendable, Equatable {
+        public let query: LatencyHistogramMetrics
+        public let commit: LatencyHistogramMetrics
+        public let checkpoint: LatencyHistogramMetrics
+        public let vectorSearch: LatencyHistogramMetrics
+        public let ftsSearch: LatencyHistogramMetrics
+        public let ppr: LatencyHistogramMetrics
+        public let contextRetrieval: LatencyHistogramMetrics
+
+        enum CodingKeys: String, CodingKey {
+            case query
+            case commit
+            case checkpoint
+            case vectorSearch = "vector_search"
+            case ftsSearch = "fts_search"
+            case ppr
+            case contextRetrieval = "context_retrieval"
+        }
+    }
+
+    public struct StreamsMetrics: Codable, Sendable, Equatable {
+        public let changefeedRetention: String
+        public let changefeedOldestSequence: UInt64
+        public let changefeedLastSequence: UInt64
+        public let consumers: [StreamConsumerLag]
+
+        enum CodingKeys: String, CodingKey {
+            case changefeedRetention = "changefeed_retention"
+            case changefeedOldestSequence = "changefeed_oldest_sequence"
+            case changefeedLastSequence = "changefeed_last_sequence"
+            case consumers
+        }
+    }
+
+    public let version: String
+    public let path: String
+    public let readOnly: Bool
+    public let uptimeMs: UInt64
+    public let timestampMs: Int64
+    public let graph: GraphMetrics
+    public let storage: [String: Double]
+    public let bufferPool: [String: Double]
+    public let queries: QueryMetrics
+    public let latencies: Latencies
+    public let streams: StreamsMetrics
+    public let slowQueries: [SlowQueryEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case path
+        case readOnly = "read_only"
+        case uptimeMs = "uptime_ms"
+        case timestampMs = "timestamp_ms"
+        case graph
+        case storage
+        case bufferPool = "buffer_pool"
+        case queries
+        case latencies
+        case streams
+        case slowQueries = "slow_queries"
+    }
+}
