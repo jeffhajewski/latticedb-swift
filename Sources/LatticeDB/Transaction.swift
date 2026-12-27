@@ -70,6 +70,54 @@ public final class Transaction {
         return Node(id: nodeID, labels: labels, properties: storedProps)
     }
 
+    /// Creates multiple labeled, property-bearing nodes in a single high-throughput FFI round-trip.
+    @discardableResult
+    public func batchInsertNodes(_ nodes: [NodeSpec]) throws -> [NodeID] {
+        let h = try requireOpen()
+        guard !nodes.isEmpty else { return [] }
+
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            var cSpecs: [lattice_node_spec] = []
+            cSpecs.reserveCapacity(nodes.count)
+
+            for spec in nodes {
+                let cLabelsPtr: UnsafePointer<UnsafePointer<CChar>?>?
+                if spec.labels.isEmpty {
+                    cLabelsPtr = nil
+                } else {
+                    let cLabelList: [UnsafePointer<CChar>?] = spec.labels.map { Optional(arena.allocCString($0)) }
+                    cLabelsPtr = arena.allocBuffer(cLabelList)
+                }
+                let (cPropsPtr, propCount) = arena.allocPropertyEntries(spec.properties)
+                cSpecs.append(
+                    lattice_node_spec(
+                        labels: cLabelsPtr,
+                        label_count: UInt32(spec.labels.count),
+                        properties: cPropsPtr,
+                        property_count: propCount
+                    )
+                )
+            }
+
+            var outIDs = Array(repeating: lattice_node_id(0), count: nodes.count)
+            var createdCount: UInt32 = 0
+            let rc = cSpecs.withUnsafeBufferPointer { specsBuf in
+                outIDs.withUnsafeMutableBufferPointer { idsBuf in
+                    lattice_batch_insert_nodes(
+                        h,
+                        specsBuf.baseAddress,
+                        UInt32(specsBuf.count),
+                        idsBuf.baseAddress,
+                        &createdCount
+                    )
+                }
+            }
+            try checkLatticeError(rc)
+            return Array(outIDs.prefix(Int(createdCount)))
+        }
+    }
+
     public func nodeExists(id: NodeID) throws -> Bool {
         let h = try requireOpen()
         var exists = false
@@ -204,6 +252,48 @@ public final class Transaction {
             }
         }
         return Edge(id: edgeID, sourceID: sourceID, targetID: targetID, type: type, properties: storedProps)
+    }
+
+    /// Creates multiple typed, property-bearing relationships in a single high-throughput FFI round-trip.
+    @discardableResult
+    public func batchInsertEdges(_ edges: [EdgeSpec]) throws -> [EdgeID] {
+        let h = try requireOpen()
+        guard !edges.isEmpty else { return [] }
+
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            var cSpecs: [lattice_edge_spec] = []
+            cSpecs.reserveCapacity(edges.count)
+
+            for spec in edges {
+                let (cPropsPtr, propCount) = arena.allocPropertyEntries(spec.properties)
+                cSpecs.append(
+                    lattice_edge_spec(
+                        source: spec.sourceID,
+                        target: spec.targetID,
+                        edge_type: arena.allocCString(spec.type),
+                        properties: cPropsPtr,
+                        property_count: propCount
+                    )
+                )
+            }
+
+            var outIDs = Array(repeating: lattice_edge_id(0), count: edges.count)
+            var createdCount: UInt32 = 0
+            let rc = cSpecs.withUnsafeBufferPointer { specsBuf in
+                outIDs.withUnsafeMutableBufferPointer { idsBuf in
+                    lattice_batch_insert_edges(
+                        h,
+                        specsBuf.baseAddress,
+                        UInt32(specsBuf.count),
+                        idsBuf.baseAddress,
+                        &createdCount
+                    )
+                }
+            }
+            try checkLatticeError(rc)
+            return Array(outIDs.prefix(Int(createdCount)))
+        }
     }
 
     public func deleteEdge(from sourceID: NodeID, to targetID: NodeID, type: String) throws {
@@ -368,6 +458,24 @@ public final class Transaction {
     public func retrieveContext(options: ContextOptions) throws -> ContextResult {
         let h = try requireOpen()
         return try runRetrieveContext(handle: h, isTxn: true, options: options)
+    }
+
+    /// Resolves an entity surface form across exact/folded, alias, fuzzy, and semantic vector tiers,
+    /// optionally recording aliases or creating missing canonical entities inside this transaction.
+    @discardableResult
+    public func resolveEntity(
+        label: String,
+        name: String,
+        options: ResolveEntityOptions = ResolveEntityOptions()
+    ) throws -> ResolveEntityResult {
+        let h = try requireOpen()
+        return try runResolveEntity(
+            txnHandle: h,
+            isReadOnly: isReadOnly,
+            label: label,
+            name: name,
+            options: options
+        )
     }
 
     // MARK: - Durable Streams

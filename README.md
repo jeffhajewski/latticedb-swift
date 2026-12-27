@@ -5,11 +5,16 @@ Native Swift 6 client for **[LatticeDB](https://latticedb.org)** — an embedded
 ## Highlights
 
 - **Zero External Dependencies & Zero `unsafeFlags`**: Links against `LatticeDBCore.xcframework` (`CLattice`) so downstream iOS and macOS apps consume `LatticeDB` directly via Swift Package Manager.
-- **Swift 6 Strict Concurrency Ready**: Strongly-typed `Sendable` models (`PropertyValue`, `Node`, `Edge`, `QueryResult`, `ContextResult`, `DatabaseMetrics`, `MergeStats`).
+- **Native GGUF BERT Embeddings & Cross-Encoder Reranking (`Accelerate` AMX + `Metal` GPU + SIMD)**: `LocalEmbedder`, `Embedding.localEmbed` / `localEmbedBatch`, and `Embedding.localRerank` execute memory-mapped `.gguf` bi-encoders and cross-encoder rerankers (`bge-small`, `minilm`, `ms-marco-minilm`, `hf://...`, or local `.gguf` files) directly on Apple Silicon AMX and Metal GPU with zero external ML runtimes, plus inline Cypher `embed(text[, model])` and `rerank(query, doc[, model])`.
+- **Incremental Codebase, Repo & Markdown Graph Indexer**: `db.indexDirectory(_:options:)` materializes and maintains `:Document`, `:Section`, and `:Symbol` graphs (`[[WikiLinks]]`, YAML frontmatter, lexical symbols across 11 languages, resolved `:IMPORTS`, inline `:MENTIONS`) with O(1) SHA-256 unchanged-file skipping.
+- **Temporal Cypher `MATCH ... AS OF` & `LatticeChatMemory`**: First-class point-in-time queries over `[valid_from, valid_to)` validity intervals, paired with `LatticeChatMemory` for entity-linked multi-turn agent conversations.
+- **2.09M nodes/s Batched Graph Mutations**: `txn.batchInsertNodes(_:)` and `txn.batchInsertEdges(_:)` ingest thousands of labeled, property-bearing nodes and relationships in a single FFI round-trip.
+- **4-Tier Native Entity Resolution**: `db.resolveEntity(label:name:options:)` and `txn.resolveEntity(...)` cascade across case/accent-folded exact matches, recorded `aliases`, Levenshtein fuzzy search, and scoped HNSW semantic similarity.
+- **Hybrid GraphRAG, Ebbinghaus Recency Decay & Forward-Push Local PPR**: `db.retrieveContext(options:)` fuses BM25 full-text, scoped HNSW vector k-NN, Reciprocal Rank Fusion (RRF), continuous Ebbinghaus time-decay (`recencyHalfLifeMilliseconds`), importance weighting, and Local Personalized PageRank into token-budgeted LLM context.
+- **Swift 6 Strict Concurrency Ready**: Strongly-typed `Sendable` models (`PropertyValue`, `Node`, `Edge`, `NodeSpec`, `EdgeSpec`, `QueryResult`, `ContextResult`, `ResolveEntityResult`, `DatabaseMetrics`, `MergeStats`).
 - **One-Call LPR1 Packed Cypher Engine**: `db.query(_:parameters:)` serializes and decodes entire Cypher result sets in a single FFI round-trip, including `CALL db.metrics()`, `CALL algo.ppr(...)`, `CALL algo.shortestPath(...)`, and `CALL db.retrieveContext(...)`.
-- **Hybrid GraphRAG & Forward-Push Local PPR**: `db.retrieveContext(options:)` fuses BM25 full-text, scoped HNSW vector k-NN, Reciprocal Rank Fusion (RRF), and Local Personalized PageRank into token-budgeted LLM context.
 - **Instant Copy-on-Write Branching, Diff & Merge**: `let sandbox = try db.fork()`, `try sandbox.diff(from: db)`, and `try db.mergeFork(sandbox)` for speculative agent execution.
-- **Declarative `AutoEmbedder` & Durable Changefeed**: Background or manual `syncOnce()` vector indexing with built-in feedback-loop prevention and consumer lag tracking.
+- **Declarative `AutoEmbedder` & Durable Changefeed**: Background or manual `syncOnce()` vector indexing (with batched `LocalEmbedder` support) and built-in feedback-loop prevention.
 - **Built-In Engine Observability**: Microsecond latency histograms (`p50`/`p95`/`p99`/`max`), slow-query flight recorder, structured `db.metrics()`, and Prometheus/OpenMetrics `db.metricsPrometheus()`.
 
 ## Local Setup (with sibling `latticedb` checkout)
@@ -34,40 +39,59 @@ let db = try Database.open(path: "memory.ltdb", options: OpenOptions(create: tru
 defer { try? db.close() }
 
 try db.createNodeFTSIndex(label: "Memory", property: "body")
+try db.createNodePropertyIndex(label: "Entity", property: "name")
+try db.createNodeFTSIndex(label: "Entity", property: "name")
+
+// Native local GGUF embeddings (auto-downloads 'bge-small' on first use, accelerated via Accelerate AMX + Metal)
+let localEmbedder = try LocalEmbedder(model: "bge-small")
 let embedder = try AutoEmbedder(
     database: db,
     label: "Memory",
     sourceProperties: ["title", "body"],
-    dimensions: 128
+    localEmbedder: localEmbedder
 )
 
 try db.write { txn in
-    let a = try txn.createNode(
-        labels: ["Memory"],
-        properties: [
-            "title": "Personalized PageRank",
-            "body": "Forward-push spreading activation for local GraphRAG agents"
-        ]
-    )
-    let b = try txn.createNode(
-        labels: ["Memory"],
-        properties: [
-            "title": "Copy-on-Write Forking",
-            "body": "Speculative sandbox branches with diff and atomic mergeFork"
-        ]
-    )
-    try txn.createEdge(from: a.id, to: b.id, type: "RELATES_TO")
+    let ids = try txn.batchInsertNodes([
+        NodeSpec(
+            labels: ["Memory"],
+            properties: [
+                "title": "Personalized PageRank",
+                "body": "Forward-push spreading activation for local GraphRAG agents",
+                "importance": 2.0,
+            ]
+        ),
+        NodeSpec(
+            labels: ["Memory"],
+            properties: [
+                "title": "Copy-on-Write Forking",
+                "body": "Speculative sandbox branches with diff and atomic mergeFork",
+                "importance": 1.5,
+            ]
+        ),
+    ])
+
+    // 4-tier native entity resolution (exact/folded -> aliases -> Levenshtein fuzzy -> HNSW semantic)
+    let canonical = try txn.resolveEntity(label: "Entity", name: "LatticeDB")
+    _ = try txn.batchInsertEdges([
+        EdgeSpec(from: ids[0], to: ids[1], type: "RELATES_TO"),
+        EdgeSpec(from: ids[0], to: canonical.nodeID, type: "ABOUT"),
+    ])
 }
 
 try embedder.syncOnce()
 
-// One-call GraphRAG context retrieval
+// One-call GraphRAG context retrieval with recency decay & importance weighting
 let ctx = try db.retrieveContext(
     options: ContextOptions(
         query: "spreading activation",
-        useHashEmbed: true,
+        useLocalEmbed: true,
+        embedModel: "bge-small",
         maxHops: 2,
-        maxTokens: 1500
+        maxTokens: 1500,
+        recencyHalfLifeMilliseconds: 7 * 86_400_000,
+        importanceProperty: "importance",
+        importanceWeight: 0.5
     )
 )
 print(ctx.text)

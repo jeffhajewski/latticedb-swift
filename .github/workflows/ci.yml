@@ -1,0 +1,41 @@
+name: Swift CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  ZIG_VERSION: "0.16.0"
+
+jobs:
+  swift-test:
+    name: Build XCFramework & Test Swift 6 Client
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout latticedb-swift
+        uses: actions/checkout@v4
+        with:
+          path: latticedb-swift
+
+      - name: Checkout latticedb core
+        uses: actions/checkout@v4
+        with:
+          repository: jeffhajewski/latticedb
+          ref: main
+          path: latticedb
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Stage LatticeDBCore.xcframework
+        working-directory: latticedb-swift
+        run: ./scripts/sync_xcframework.sh
+
+      - name: Run Swift 6 Test Suite
+        working-directory: latticedb-swift
+        run: swift test

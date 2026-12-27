@@ -10,7 +10,7 @@ public final class Database: @unchecked Sendable {
 
     /// Returns the native LatticeDB engine version string.
     public static var version: String {
-        guard let ptr = lattice_version() else { return "0.21.0" }
+        guard let ptr = lattice_version() else { return "0.22.1" }
         return String(cString: ptr)
     }
 
@@ -454,6 +454,73 @@ public final class Database: @unchecked Sendable {
         return try runRetrieveContext(handle: h, isTxn: false, options: options)
     }
 
+    /// Resolves an entity surface form across exact/folded, alias, fuzzy, and semantic vector tiers,
+    /// automatically opening a read-write or read-only transaction based on `options`.
+    @discardableResult
+    public func resolveEntity(
+        label: String,
+        name: String,
+        options: ResolveEntityOptions = ResolveEntityOptions()
+    ) throws -> ResolveEntityResult {
+        let shouldMutate = (options.createIfMissing ?? true) || (options.recordAlias ?? true)
+        if shouldMutate {
+            return try write { txn in
+                try txn.resolveEntity(label: label, name: name, options: options)
+            }
+        } else {
+            return try read { txn in
+                try txn.resolveEntity(label: label, name: name, options: options)
+            }
+        }
+    }
+
+    /// Incrementally indexes a local directory, codebase, or Markdown/Obsidian vault into a knowledge graph
+    /// (`:Document`, `:Section`, `:Symbol`, `:HAS_SECTION`, `:NEXT_SECTION`, `:LINKS_TO`, `:DEFINES`, `:DEFINED_IN`,
+    /// `:IMPORTS`, `:MENTIONS`) with O(1) SHA-256 unchanged-file skipping.
+    @discardableResult
+    public func indexDirectory(
+        _ directoryPath: String,
+        options: IndexOptions = IndexOptions()
+    ) throws -> IndexStats {
+        let h = try requireHandle()
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            var cOpts = lattice_index_options()
+            cOpts.struct_size = MemoryLayout<lattice_index_options>.size
+            cOpts.max_file_bytes = max(0, options.maxFileBytes)
+            cOpts.chunk_max_chars = max(0, options.chunkMaxChars)
+            if let em = options.embedModel, !em.isEmpty {
+                cOpts.embed_model = arena.allocCString(em)
+            }
+            cOpts.hash_embed_dims = options.hashEmbedDimensions
+            cOpts.disable_prune_deleted = !options.pruneDeleted
+            cOpts.disable_gitignore = !options.respectGitignore
+            cOpts.use_hash_embed = options.useHashEmbed
+            cOpts.use_local_embed = options.useLocalEmbed || (options.embedModel?.isEmpty == false)
+
+            var cStats = lattice_index_stats()
+            let rc = directoryPath.withCString { cDir in
+                withUnsafePointer(to: &cOpts) { optsPtr in
+                    lattice_index_directory(h, cDir, optsPtr, &cStats)
+                }
+            }
+            try checkLatticeError(rc)
+            return IndexStats(
+                filesScanned: cStats.files_scanned,
+                filesAdded: cStats.files_added,
+                filesUpdated: cStats.files_updated,
+                filesUnchanged: cStats.files_unchanged,
+                filesDeleted: cStats.files_deleted,
+                filesSkipped: cStats.files_skipped,
+                sectionsCreated: cStats.sections_created,
+                symbolsCreated: cStats.symbols_created,
+                linksCreated: cStats.links_created,
+                embeddingsComputed: cStats.embeddings_computed,
+                durationNanoseconds: cStats.duration_ns
+            )
+        }
+    }
+
     // MARK: - Durable Streams & Changefeed
 
     public func readStream(
@@ -734,5 +801,25 @@ public final class Database: @unchecked Sendable {
         var misses: UInt64 = 0
         try checkLatticeError(lattice_query_cache_stats(h, &entries, &hits, &misses))
         return (entries, hits, misses)
+    }
+}
+
+/// Embedded `lattice` CLI runner (`info`, `query`, `models`, `embed`, `mcp`, `studio`, etc.).
+public enum LatticeCLI {
+    /// Executes the embedded `lattice` CLI with `arguments` (excluding `argv[0]`) and returns its exit code.
+    @discardableResult
+    public static func run(arguments: [String], programName: String = "lattice") -> Int32 {
+        let arena = CValueArena()
+        return withExtendedLifetime(arena) {
+            var cArgs: [UnsafePointer<CChar>?] = []
+            cArgs.reserveCapacity(arguments.count + 1)
+            cArgs.append(arena.allocCString(programName))
+            for arg in arguments {
+                cArgs.append(arena.allocCString(arg))
+            }
+            return cArgs.withUnsafeBufferPointer { buf in
+                lattice_cli_run(Int32(buf.count), buf.baseAddress)
+            }
+        }
     }
 }

@@ -214,6 +214,54 @@ public struct Edge: Sendable, Equatable {
     }
 }
 
+/// Specification for creating a labeled, property-bearing node inside `Transaction.batchInsertNodes(_:)`.
+public struct NodeSpec: Sendable, Equatable {
+    public var labels: [String]
+    public var properties: [String: PropertyValue]
+
+    public init(labels: [String] = [], properties: [String: PropertyValue] = [:]) {
+        self.labels = labels
+        self.properties = properties
+    }
+}
+
+public typealias BatchNodeSpec = NodeSpec
+
+/// Specification for creating a typed, property-bearing relationship inside `Transaction.batchInsertEdges(_:)`.
+public struct EdgeSpec: Sendable, Equatable {
+    public var sourceID: NodeID
+    public var targetID: NodeID
+    public var type: String
+    public var properties: [String: PropertyValue]
+
+    public init(
+        from sourceID: NodeID,
+        to targetID: NodeID,
+        type: String,
+        properties: [String: PropertyValue] = [:]
+    ) {
+        self.sourceID = sourceID
+        self.targetID = targetID
+        self.type = type
+        self.properties = properties
+    }
+}
+
+public typealias BatchEdgeSpec = EdgeSpec
+
+/// Metadata and active hardware execution backend for a local GGUF embedding model.
+public struct LocalEmbedModelInfo: Sendable, Equatable {
+    public let dimensions: UInt32
+    public let backend: String
+    public let path: String
+
+    public init(dimensions: UInt32, backend: String, path: String) {
+        self.dimensions = dimensions
+        self.backend = backend
+        self.path = path
+    }
+}
+
 /// Materialized result of a Cypher query.
 public struct QueryResult: Sendable, Equatable, Sequence {
     public let columns: [String]
@@ -359,6 +407,11 @@ public struct ContextOptions: Sendable, Equatable {
     public var vectorLabel: String?
     public var vectorProperty: String?
     public var useHashEmbed: Bool
+    public var useLocalEmbed: Bool
+    public var embedModel: String?
+    public var useLocalRerank: Bool
+    public var rerankModel: String?
+    public var rerankProperty: String?
     public var damping: Double
     public var epsilon: Double
     public var maxHops: UInt16
@@ -367,6 +420,11 @@ public struct ContextOptions: Sendable, Equatable {
     public var penalizeHubs: Bool
     public var activeOnly: Bool
     public var asOfMilliseconds: Int64?
+    public var recencyHalfLifeMilliseconds: UInt64
+    public var referenceTimeMilliseconds: Int64?
+    public var recencyProperty: String?
+    public var importanceProperty: String?
+    public var importanceWeight: Double
 
     public init(
         query: String? = nil,
@@ -377,6 +435,11 @@ public struct ContextOptions: Sendable, Equatable {
         vectorLabel: String? = nil,
         vectorProperty: String? = nil,
         useHashEmbed: Bool = false,
+        useLocalEmbed: Bool = false,
+        embedModel: String? = nil,
+        useLocalRerank: Bool = false,
+        rerankModel: String? = nil,
+        rerankProperty: String? = nil,
         damping: Double = 0.85,
         epsilon: Double = 1e-4,
         maxHops: UInt16 = 2,
@@ -384,7 +447,12 @@ public struct ContextOptions: Sendable, Equatable {
         maxTokens: UInt32 = 2000,
         penalizeHubs: Bool = true,
         activeOnly: Bool = false,
-        asOfMilliseconds: Int64? = nil
+        asOfMilliseconds: Int64? = nil,
+        recencyHalfLifeMilliseconds: UInt64 = 0,
+        referenceTimeMilliseconds: Int64? = nil,
+        recencyProperty: String? = nil,
+        importanceProperty: String? = nil,
+        importanceWeight: Double = 0.0
     ) {
         self.query = query
         self.queryVector = queryVector
@@ -394,6 +462,11 @@ public struct ContextOptions: Sendable, Equatable {
         self.vectorLabel = vectorLabel
         self.vectorProperty = vectorProperty
         self.useHashEmbed = useHashEmbed
+        self.useLocalEmbed = useLocalEmbed
+        self.embedModel = embedModel
+        self.useLocalRerank = useLocalRerank
+        self.rerankModel = rerankModel
+        self.rerankProperty = rerankProperty
         self.damping = damping
         self.epsilon = epsilon
         self.maxHops = maxHops
@@ -402,6 +475,88 @@ public struct ContextOptions: Sendable, Equatable {
         self.penalizeHubs = penalizeHubs
         self.activeOnly = activeOnly
         self.asOfMilliseconds = asOfMilliseconds
+        self.recencyHalfLifeMilliseconds = recencyHalfLifeMilliseconds
+        self.referenceTimeMilliseconds = referenceTimeMilliseconds
+        self.recencyProperty = recencyProperty
+        self.importanceProperty = importanceProperty
+        self.importanceWeight = importanceWeight
+    }
+}
+
+/// Resolution tier matched by `Database.resolveEntity` / `Transaction.resolveEntity`.
+public enum EntityMatchKind: UInt32, Sendable, Equatable {
+    case none = 0
+    case exact = 1
+    case alias = 2
+    case fuzzy = 3
+    case semantic = 4
+    case created = 5
+}
+
+/// Options for 4-tier lexical and semantic entity resolution.
+public struct ResolveEntityOptions: Sendable, Equatable {
+    public var nameProperty: String
+    public var aliasesProperty: String?
+    public var vectorProperty: String?
+    public var queryVector: [Float]?
+    public var maxEditDistance: UInt32
+    public var maxVectorDistance: Float
+    public var disableFuzzy: Bool
+    public var useHashEmbed: Bool
+    public var useLocalEmbed: Bool
+    public var embedModel: String?
+    public var createIfMissing: Bool?
+    public var recordAlias: Bool?
+
+    public init(
+        nameProperty: String = "name",
+        aliasesProperty: String? = "aliases",
+        vectorProperty: String? = nil,
+        queryVector: [Float]? = nil,
+        maxEditDistance: UInt32 = 2,
+        maxVectorDistance: Float = 0.15,
+        disableFuzzy: Bool = false,
+        useHashEmbed: Bool = false,
+        useLocalEmbed: Bool = false,
+        embedModel: String? = nil,
+        createIfMissing: Bool? = nil,
+        recordAlias: Bool? = nil
+    ) {
+        self.nameProperty = nameProperty
+        self.aliasesProperty = aliasesProperty
+        self.vectorProperty = vectorProperty
+        self.queryVector = queryVector
+        self.maxEditDistance = maxEditDistance
+        self.maxVectorDistance = maxVectorDistance
+        self.disableFuzzy = disableFuzzy
+        self.useHashEmbed = useHashEmbed
+        self.useLocalEmbed = useLocalEmbed
+        self.embedModel = embedModel
+        self.createIfMissing = createIfMissing
+        self.recordAlias = recordAlias
+    }
+}
+
+/// Result returned by `Database.resolveEntity` / `Transaction.resolveEntity`.
+public struct ResolveEntityResult: Sendable, Equatable {
+    public let found: Bool
+    public let created: Bool
+    public let nodeID: NodeID
+    public let matchKind: EntityMatchKind
+    public let confidence: Double
+
+    public init(
+        found: Bool,
+        created: Bool,
+        nodeID: NodeID,
+        matchKind: EntityMatchKind,
+        confidence: Double
+    ) {
+        self.found = found
+        self.created = created
+        self.nodeID = nodeID
+        self.matchKind = matchKind
+        self.confidence = confidence
     }
 }
 
@@ -431,6 +586,53 @@ public struct ContextResult: Sendable, Equatable {
     public let text: String
     public let estimatedTokens: UInt32
     public let truncated: Bool
+}
+
+/// Options for incremental directory, codebase, and Markdown/Obsidian graph indexing (`Database.indexDirectory`).
+public struct IndexOptions: Sendable, Equatable {
+    public var maxFileBytes: Int
+    public var chunkMaxChars: Int
+    public var embedModel: String?
+    public var hashEmbedDimensions: UInt16
+    public var pruneDeleted: Bool
+    public var respectGitignore: Bool
+    public var useHashEmbed: Bool
+    public var useLocalEmbed: Bool
+
+    public init(
+        maxFileBytes: Int = 0,
+        chunkMaxChars: Int = 0,
+        embedModel: String? = nil,
+        hashEmbedDimensions: UInt16 = 0,
+        pruneDeleted: Bool = true,
+        respectGitignore: Bool = true,
+        useHashEmbed: Bool = false,
+        useLocalEmbed: Bool = false
+    ) {
+        self.maxFileBytes = maxFileBytes
+        self.chunkMaxChars = chunkMaxChars
+        self.embedModel = embedModel
+        self.hashEmbedDimensions = hashEmbedDimensions
+        self.pruneDeleted = pruneDeleted
+        self.respectGitignore = respectGitignore
+        self.useHashEmbed = useHashEmbed
+        self.useLocalEmbed = useLocalEmbed
+    }
+}
+
+/// Statistics returned by `Database.indexDirectory`.
+public struct IndexStats: Sendable, Equatable {
+    public let filesScanned: UInt64
+    public let filesAdded: UInt64
+    public let filesUpdated: UInt64
+    public let filesUnchanged: UInt64
+    public let filesDeleted: UInt64
+    public let filesSkipped: UInt64
+    public let sectionsCreated: UInt64
+    public let symbolsCreated: UInt64
+    public let linksCreated: UInt64
+    public let embeddingsComputed: UInt64
+    public let durationNanoseconds: UInt64
 }
 
 /// Microsecond latency histogram summary inside `DatabaseMetrics`.

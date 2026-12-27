@@ -61,6 +61,33 @@ final class CValueArena {
         return (UnsafePointer(buf), UInt32(count))
     }
 
+    func allocBuffer<T>(_ elements: [T]) -> UnsafePointer<T>? {
+        guard !elements.isEmpty else { return nil }
+        let buf = UnsafeMutablePointer<T>.allocate(capacity: elements.count)
+        buf.initialize(from: elements, count: elements.count)
+        let count = elements.count
+        deallocators.append {
+            buf.deinitialize(count: count)
+            buf.deallocate()
+        }
+        return UnsafePointer(buf)
+    }
+
+    func allocPropertyEntries(_ properties: [String: PropertyValue]) -> (UnsafePointer<lattice_property_entry>?, UInt32) {
+        guard !properties.isEmpty else { return (nil, 0) }
+        var entries: [lattice_property_entry] = []
+        entries.reserveCapacity(properties.count)
+        for (key, value) in properties {
+            entries.append(
+                lattice_property_entry(
+                    key: allocCString(key),
+                    value: makeValue(value)
+                )
+            )
+        }
+        return (allocBuffer(entries), UInt32(entries.count))
+    }
+
     func makeValue(_ value: PropertyValue) -> lattice_value {
         var cVal = lattice_value()
         switch value {
@@ -516,7 +543,8 @@ func runRetrieveContext(
 ) throws -> ContextResult {
     let arena = CValueArena()
     return try withExtendedLifetime(arena) {
-        var cOpts = lattice_context_options()
+        var cOpts = lattice_context_options_v3()
+        cOpts.struct_size = MemoryLayout<lattice_context_options_v3>.size
         if let q = options.query, !q.isEmpty {
             let (ptr, len) = arena.allocUTF8Bytes(q)
             cOpts.query_text = ptr
@@ -551,6 +579,29 @@ func runRetrieveContext(
             cOpts.has_as_of_ms = true
             cOpts.as_of_ms = asOf
         }
+        cOpts.recency_half_life_ms = options.recencyHalfLifeMilliseconds
+        if let refTime = options.referenceTimeMilliseconds {
+            cOpts.has_reference_time_ms = true
+            cOpts.reference_time_ms = refTime
+        }
+        if let rp = options.recencyProperty, !rp.isEmpty {
+            cOpts.recency_property = arena.allocCString(rp)
+        }
+        if let ip = options.importanceProperty, !ip.isEmpty {
+            cOpts.importance_property = arena.allocCString(ip)
+        }
+        cOpts.importance_weight = options.importanceWeight
+        cOpts.use_local_embed = options.useLocalEmbed
+        if let em = options.embedModel, !em.isEmpty {
+            cOpts.embed_model = arena.allocCString(em)
+        }
+        cOpts.use_local_rerank = options.useLocalRerank
+        if let rm = options.rerankModel, !rm.isEmpty {
+            cOpts.rerank_model = arena.allocCString(rm)
+        }
+        if let rprop = options.rerankProperty, !rprop.isEmpty {
+            cOpts.rerank_property = arena.allocCString(rprop)
+        }
 
         var resPtr: OpaquePointer?
         let rc: lattice_error = options.seeds.withUnsafeBufferPointer { seedsBuf in
@@ -558,9 +609,9 @@ func runRetrieveContext(
             cOpts.seed_count = seedsBuf.count
             return withUnsafePointer(to: &cOpts) { optsPtr in
                 if isTxn {
-                    return lattice_retrieve_context_txn(handle, optsPtr, &resPtr)
+                    return lattice_retrieve_context_txn_v3(handle, optsPtr, &resPtr)
                 } else {
-                    return lattice_retrieve_context(handle, optsPtr, &resPtr)
+                    return lattice_retrieve_context_v3(handle, optsPtr, &resPtr)
                 }
             }
         }
@@ -624,6 +675,82 @@ func runRetrieveContext(
             text: text,
             estimatedTokens: estTokens,
             truncated: truncated
+        )
+    }
+}
+
+func runResolveEntity(
+    txnHandle: OpaquePointer,
+    isReadOnly: Bool,
+    label: String,
+    name: String,
+    options: ResolveEntityOptions
+) throws -> ResolveEntityResult {
+    let effectiveCreate = options.createIfMissing ?? !isReadOnly
+    let effectiveRecord = options.recordAlias ?? !isReadOnly
+    if isReadOnly && effectiveCreate {
+        throw LatticeError.engine(
+            code: .readOnly,
+            message: "Cannot resolveEntity with createIfMissing=true in a read-only transaction"
+        )
+    }
+
+    let arena = CValueArena()
+    return try withExtendedLifetime(arena) {
+        var cOpts = lattice_resolve_entity_options()
+        cOpts.struct_size = MemoryLayout<lattice_resolve_entity_options>.size
+        cOpts.label = arena.allocCString(label)
+        cOpts.name = arena.allocCString(name)
+        cOpts.name_len = name.utf8.count
+        cOpts.name_property = arena.allocCString(options.nameProperty)
+        if let aliasesProp = options.aliasesProperty {
+            cOpts.aliases_property = arena.allocCString(aliasesProp)
+        } else {
+            cOpts.aliases_property = arena.allocCString("")
+        }
+        if let vectorProp = options.vectorProperty, !vectorProp.isEmpty {
+            cOpts.vector_property = arena.allocCString(vectorProp)
+        }
+
+        if let qVec = options.queryVector, !qVec.isEmpty {
+            let (ptr, dims) = arena.allocFloats(qVec)
+            cOpts.query_vector = ptr
+            cOpts.query_vector_dims = dims
+        } else if options.useLocalEmbed, !name.isEmpty {
+            let embedded = try Embedding.localEmbed(name, model: options.embedModel)
+            if !embedded.isEmpty {
+                let (ptr, dims) = arena.allocFloats(embedded)
+                cOpts.query_vector = ptr
+                cOpts.query_vector_dims = dims
+            }
+        }
+
+        if options.disableFuzzy || options.maxEditDistance == 0 {
+            cOpts.disable_fuzzy = true
+            cOpts.max_edit_distance = 0
+        } else {
+            cOpts.disable_fuzzy = false
+            cOpts.max_edit_distance = options.maxEditDistance
+        }
+
+        cOpts.max_vector_distance = options.maxVectorDistance
+        cOpts.use_hash_embed = options.useHashEmbed
+        cOpts.create_if_missing = effectiveCreate
+        cOpts.record_alias = effectiveRecord
+
+        var cOut = lattice_resolve_entity_result()
+        let rc = withUnsafePointer(to: &cOpts) { optsPtr in
+            lattice_resolve_entity(txnHandle, optsPtr, &cOut)
+        }
+        try checkLatticeError(rc)
+
+        let matchKind = EntityMatchKind(rawValue: cOut.match_kind.rawValue) ?? .none
+        return ResolveEntityResult(
+            found: cOut.found,
+            created: cOut.created,
+            nodeID: cOut.node_id,
+            matchKind: matchKind,
+            confidence: cOut.confidence
         )
     }
 }

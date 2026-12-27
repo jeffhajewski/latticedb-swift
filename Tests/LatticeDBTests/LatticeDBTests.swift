@@ -6,7 +6,7 @@ import Testing
 struct LatticeDBTests {
     @Test("CRUD, Cypher packed queries, nested properties, and serialization round-trip")
     func crudCypherAndSerialize() throws {
-        #expect(Database.version == "0.21.0")
+        #expect(Database.version == "0.22.1")
         let db = try Database.inMemory()
         defer { try? db.close() }
 
@@ -248,5 +248,442 @@ struct LatticeDBTests {
         let rows = try backupDB.query("MATCH (n:Note) RETURN n.title AS title")
         #expect(rows.count == 1)
         #expect(rows.rows[0]["title"] == .string("Durable Swift Graph"))
+    }
+
+    @Test("Batched node/edge writes, 4-tier entity resolution, and GraphRAG recency + importance")
+    func batchWritesEntityResolutionAndGraphRAGV2() throws {
+        let db = try Database.inMemory()
+        defer { try? db.close() }
+
+        try db.createNodePropertyIndex(label: "Entity", property: "name")
+        try db.createNodeFTSIndex(label: "Entity", property: "name")
+        try db.createNodeFTSIndex(label: "Memory", property: "text")
+
+        // Read-only entity resolution probe on missing entity does not create a node
+        let missing = try db.resolveEntity(
+            label: "Entity",
+            name: "NonExistentDB",
+            options: ResolveEntityOptions(createIfMissing: false, recordAlias: false)
+        )
+        #expect(missing.found == false)
+        #expect(missing.created == false)
+        #expect(missing.matchKind == .none)
+
+        try db.write { txn in
+            let pg = try txn.resolveEntity(label: "Entity", name: "PostgreSQL")
+            #expect(pg.created == true)
+            #expect(pg.matchKind == .created)
+
+            // Punctuation/case-folded exact tier
+            let folded = try txn.resolveEntity(label: "Entity", name: "Postgre-SQL")
+            #expect(folded.created == false)
+            #expect(folded.nodeID == pg.nodeID)
+            #expect(folded.matchKind == .exact)
+
+            // Typo fuzzy tier + automatic alias recording
+            let fuzzy = try txn.resolveEntity(label: "Entity", name: "PostgrSQL")
+            #expect(fuzzy.created == false)
+            #expect(fuzzy.nodeID == pg.nodeID)
+            #expect(fuzzy.matchKind == .fuzzy)
+
+            // Subsequent lookup hits recorded alias directly
+            let aliasHit = try txn.resolveEntity(label: "Entity", name: "PostgrSQL")
+            #expect(aliasHit.nodeID == pg.nodeID)
+            #expect(aliasHit.matchKind == .alias)
+
+            let lt = try txn.resolveEntity(label: "Entity", name: "LatticeDB")
+            #expect(lt.created == true)
+
+            let edgeIDs = try txn.batchInsertEdges([
+                EdgeSpec(
+                    from: lt.nodeID,
+                    to: pg.nodeID,
+                    type: "BENCHMARKED_AGAINST",
+                    properties: ["speedup": 3.45, "omitted": nil]
+                ),
+                EdgeSpec(
+                    from: pg.nodeID,
+                    to: lt.nodeID,
+                    type: "INSPIRES"
+                ),
+            ])
+            #expect(edgeIDs.count == 2)
+        }
+
+        let relRows = try db.query(
+            "MATCH (a:Entity)-[r:BENCHMARKED_AGAINST]->(b:Entity) RETURN a.name AS a, b.name AS b, r.speedup AS speedup"
+        )
+        #expect(relRows.count == 1)
+        #expect(relRows.rows[0]["a"] == .string("LatticeDB"))
+        #expect(relRows.rows[0]["b"] == .string("PostgreSQL"))
+        #expect(abs((relRows.rows[0]["speedup"]?.doubleValue ?? 0) - 3.45) < 1e-6)
+
+        // Batch node insert + Ebbinghaus recency decay + importance weighting in retrieveContext v2
+        let dayMs: Int64 = 86_400_000
+        let nowMs: Int64 = 100 * dayMs
+        let memIDs = try db.write { txn in
+            try txn.batchInsertNodes([
+                NodeSpec(
+                    labels: ["Memory"],
+                    properties: [
+                        "text": "Architecture decision on vector quantization",
+                        "valid_from": .int(nowMs - 30 * dayMs),
+                        "importance": 0.1,
+                    ]
+                ),
+                NodeSpec(
+                    labels: ["Memory"],
+                    properties: [
+                        "text": "Architecture decision on vector quantization two-tier SQ8",
+                        "valid_from": .int(nowMs),
+                        "importance": 2.5,
+                    ]
+                ),
+            ])
+        }
+        #expect(memIDs.count == 2)
+
+        let ctx = try db.retrieveContext(
+            options: ContextOptions(
+                query: "Architecture decision vector quantization",
+                recencyHalfLifeMilliseconds: UInt64(2 * dayMs),
+                referenceTimeMilliseconds: nowMs,
+                importanceProperty: "importance",
+                importanceWeight: 1.0
+            )
+        )
+        #expect(ctx.nodes.count == 2)
+        #expect(ctx.nodes[0].id == memIDs[1])
+        #expect(ctx.nodes[0].score > ctx.nodes[1].score * 10.0)
+    }
+
+    @Test("Native GGUF BERT local embedding engine (Accelerate AMX / Metal / SIMD), LocalEmbedder, AutoEmbedder, and Cypher embed()")
+    func nativeGGUFLocalEmbeddings() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("latticedb-gguf-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let ggufURL = tmpDir.appendingPathComponent("synthetic_bert.gguf")
+        try Self.writeSyntheticBertGGUF(to: ggufURL)
+        let ggufPath = ggufURL.path
+
+        let info = try Embedding.localModelInfo(model: ggufPath, pullIfMissing: false)
+        #expect(info.dimensions == 8)
+        #expect(["apple_metal_amx", "apple_accelerate_amx", "simd_cpu"].contains(info.backend))
+        #expect(URL(fileURLWithPath: info.path).standardizedFileURL == ggufURL.standardizedFileURL)
+
+        let vHello = try Embedding.localEmbed("hello world", model: ggufPath)
+        #expect(vHello.count == 8)
+        let norm = sqrt(vHello.reduce(Float(0)) { $0 + $1 * $1 })
+        #expect(abs(norm - 1.0) < 1e-4)
+
+        let batch = try Embedding.localEmbedBatch(["hello world", "graph vector"], model: ggufPath)
+        #expect(batch.count == 2)
+        for i in 0 ..< 8 {
+            #expect(abs(vHello[i] - batch[0][i]) < 1e-4)
+        }
+        let dotDistinct = zip(batch[0], batch[1]).reduce(Float(0)) { $0 + $1.0 * $1.1 }
+        #expect(dotDistinct < 0.9999)
+
+        // LocalEmbedder + AutoEmbedder convenience pipeline
+        let localEmbedder = try LocalEmbedder(model: ggufPath, pullIfMissing: false)
+        #expect(localEmbedder.dimensions == 8)
+
+        let db = try Database.inMemory(options: OpenOptions(enableVectors: true, vectorDimensions: 8))
+        defer { try? db.close() }
+
+        let autoPipeline = try AutoEmbedder(
+            database: db,
+            label: "Note",
+            sourceProperties: ["text"],
+            localEmbedder: localEmbedder,
+            vectorProperty: "vec"
+        )
+        let noteIDs = try db.write { txn in
+            try txn.batchInsertNodes([
+                NodeSpec(labels: ["Note"], properties: ["text": "hello world"]),
+                NodeSpec(labels: ["Note"], properties: ["text": "graph vector"]),
+            ])
+        }
+        #expect(try autoPipeline.syncOnce() == 2)
+
+        let vecHits = try db.vectorSearchIndex(
+            label: "Note",
+            property: "vec",
+            queryVector: vHello,
+            k: 2
+        )
+        #expect(vecHits.first?.nodeID == noteIDs[0])
+
+        // Inline Cypher embed(text, model) + HNSW <=> pushdown
+        try db.query(
+            "CREATE (d:Doc {title: 'hello'}) SET d.embedding = embed('hello world', $model)",
+            parameters: ["model": .string(ggufPath)]
+        )
+        try db.query(
+            "CREATE (d:Doc {title: 'graph'}) SET d.embedding = embed('graph vector', $model)",
+            parameters: ["model": .string(ggufPath)]
+        )
+        let cypherHits = try db.query(
+            "MATCH (d:Doc) WHERE d.embedding <=> embed('hello world', $model) < 0.5 RETURN d.title AS title ORDER BY d.embedding <=> embed('hello world', $model) LIMIT 1",
+            parameters: ["model": .string(ggufPath)]
+        )
+        #expect(cypherHits.count == 1)
+        #expect(cypherHits.rows[0]["title"] == .string("hello"))
+
+        // Embedded CLI runner sanity check
+        #expect(LatticeCLI.run(arguments: ["--version"]) == 0)
+    }
+
+    @Test("Native GGUF reranking, Temporal Cypher AS OF, incremental directory indexer, and LatticeChatMemory")
+    func rerankTemporalIndexerAndChatMemory() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("latticedb-023-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let ggufURL = tmpDir.appendingPathComponent("synthetic_rerank.gguf")
+        try Self.writeSyntheticBertGGUF(to: ggufURL)
+        let ggufPath = ggufURL.path
+
+        #expect(try Embedding.localRerank("hello world", documents: []).isEmpty)
+        let scores = try Embedding.localRerank(
+            "hello world",
+            documents: ["hello world", "graph vector"],
+            model: ggufPath
+        )
+        #expect(scores.count == 2)
+        #expect(scores[0] > scores[1])
+
+        // 1. Temporal Cypher MATCH ... AS OF + Cypher rerank() + retrieveContext v3 reranking
+        let db = try Database.inMemory()
+        defer { try? db.close() }
+        try db.createNodeFTSIndex(label: "Fact", property: "text")
+
+        try db.query(
+            "CREATE (a:Person {name: 'Alice', valid_from: 1000}), " +
+                "(c1:Company {name: 'OldCorp', valid_from: 500}), " +
+                "(c2:Company {name: 'NewCorp', valid_from: 1500}), " +
+                "(a)-[:WORKS_AT {valid_from: 1000, valid_to: 2000}]->(c1), " +
+                "(a)-[:WORKS_AT {valid_from: 2000}]->(c2), " +
+                "(f1:Fact {text: 'hello world', valid_from: 1000}), " +
+                "(f2:Fact {text: 'graph vector', valid_from: 1000})"
+        )
+
+        let cypherRanked = try db.query(
+            "MATCH (f:Fact) RETURN f.text AS t, rerank('hello world', f.text, $m) AS s ORDER BY s DESC",
+            parameters: ["m": .string(ggufPath)]
+        )
+        #expect(cypherRanked.count == 2)
+        #expect(cypherRanked.rows[0]["t"] == .string("hello world"))
+
+        let fRows = try db.query("MATCH (f:Fact) RETURN id(f) AS id ORDER BY id")
+        let seedIDs = fRows.rows.compactMap { $0["id"]?.intValue.map { NodeID(bitPattern: $0) } }
+        let ctx = try db.retrieveContext(
+            options: ContextOptions(
+                query: "hello world",
+                seeds: seedIDs,
+                useLocalRerank: true,
+                rerankModel: ggufPath,
+                rerankProperty: "text"
+            )
+        )
+        #expect(ctx.nodes.count == 2)
+        #expect(ctx.nodes[0].properties["text"] == .string("hello world"))
+
+        let past = try db.query(
+            "MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF $ts RETURN c.name AS c",
+            parameters: ["ts": 1500]
+        )
+        #expect(past.rows.map { $0["c"] } == [.string("OldCorp")])
+
+        let current = try db.query(
+            "MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF $ts RETURN c.name AS c",
+            parameters: ["ts": 2000]
+        )
+        #expect(current.rows.map { $0["c"] } == [.string("NewCorp")])
+
+        // 2. Incremental directory / codebase / Markdown graph indexer
+        let repoURL = tmpDir.appendingPathComponent("repo", isDirectory: true)
+        let docsURL = repoURL.appendingPathComponent("docs", isDirectory: true)
+        let srcURL = repoURL.appendingPathComponent("Sources", isDirectory: true)
+        try FileManager.default.createDirectory(at: docsURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: srcURL, withIntermediateDirectories: true)
+
+        try "# Overview\nReferences `GraphEngine` and [[architecture]].\n"
+            .write(to: docsURL.appendingPathComponent("overview.md"), atomically: true, encoding: .utf8)
+        try "# Architecture\nPersonalized PageRank over local files.\n"
+            .write(to: docsURL.appendingPathComponent("architecture.md"), atomically: true, encoding: .utf8)
+        try "public struct GraphEngine {\n    public func run() {}\n}\n"
+            .write(to: srcURL.appendingPathComponent("GraphEngine.swift"), atomically: true, encoding: .utf8)
+
+        let idxDB = try Database.open(
+            path: tmpDir.appendingPathComponent("indexed.ltdb").path,
+            options: OpenOptions(create: true)
+        )
+        defer { try? idxDB.close() }
+
+        let st1 = try idxDB.indexDirectory(
+            repoURL.path,
+            options: IndexOptions(hashEmbedDimensions: 64, useHashEmbed: true)
+        )
+        #expect(st1.filesAdded == 3)
+        #expect(st1.filesUnchanged == 0)
+        #expect(st1.symbolsCreated >= 1)
+        #expect(st1.embeddingsComputed == st1.sectionsCreated)
+
+        let st2 = try idxDB.indexDirectory(
+            repoURL.path,
+            options: IndexOptions(hashEmbedDimensions: 64, useHashEmbed: true)
+        )
+        #expect(st2.filesUnchanged == 3)
+        #expect(st2.filesAdded == 0)
+
+        // 3. LatticeChatMemory with temporal AS OF
+        let chat = try LatticeChatMemory(database: db, sessionID: "swift-session-1")
+        _ = try chat.addUserMessage(
+            "Migrating from Postgre-SQL to LatticeDB.",
+            entities: ["Postgre-SQL", "LatticeDB"],
+            timestampMilliseconds: 1000
+        )
+        _ = try chat.addAssistantMessage(
+            "PostgreSQL entity merged cleanly.",
+            entities: ["PostgreSQL"],
+            timestampMilliseconds: 2000
+        )
+        let allMsgs = try chat.messages()
+        #expect(allMsgs.count == 2)
+        let pastMsgs = try chat.messages(asOfMilliseconds: 1500)
+        #expect(pastMsgs.count == 1)
+        #expect(pastMsgs[0].role == "user")
+        #expect(try chat.recall("Migrating").nodes.count >= 1)
+        #expect(try chat.clear() == 2)
+    }
+
+    private static func writeSyntheticBertGGUF(to url: URL) throws {
+        let vocab = [
+            "[PAD]",
+            "[UNK]",
+            "[CLS]",
+            "[SEP]",
+            "\u{2581}hello",
+            "\u{2581}world",
+            "\u{2581}graph",
+            "\u{2581}vector",
+        ]
+        let specs: [(name: String, dims: [Int])] = [
+            ("token_embd.weight", [8, vocab.count]),
+            ("position_embd.weight", [8, 16]),
+            ("token_types.weight", [8, 2]),
+            ("token_embd_norm.weight", [8]),
+            ("token_embd_norm.bias", [8]),
+            ("blk.0.attn_q.weight", [8, 8]),
+            ("blk.0.attn_q.bias", [8]),
+            ("blk.0.attn_k.weight", [8, 8]),
+            ("blk.0.attn_k.bias", [8]),
+            ("blk.0.attn_v.weight", [8, 8]),
+            ("blk.0.attn_v.bias", [8]),
+            ("blk.0.attn_output.weight", [8, 8]),
+            ("blk.0.attn_output.bias", [8]),
+            ("blk.0.attn_output_norm.weight", [8]),
+            ("blk.0.attn_output_norm.bias", [8]),
+            ("blk.0.ffn_up.weight", [8, 16]),
+            ("blk.0.ffn_up.bias", [16]),
+            ("blk.0.ffn_down.weight", [16, 8]),
+            ("blk.0.ffn_down.bias", [8]),
+            ("blk.0.layer_output_norm.weight", [8]),
+            ("blk.0.layer_output_norm.bias", [8]),
+        ]
+
+        func appendU32(_ buf: inout Data, _ val: UInt32) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { buf.append(contentsOf: $0) }
+        }
+        func appendU64(_ buf: inout Data, _ val: UInt64) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { buf.append(contentsOf: $0) }
+        }
+        func appendF32(_ buf: inout Data, _ val: Float) {
+            appendU32(&buf, val.bitPattern)
+        }
+        func appendStr(_ buf: inout Data, _ s: String) {
+            let raw = Array(s.utf8)
+            appendU64(&buf, UInt64(raw.count))
+            buf.append(contentsOf: raw)
+        }
+        func kvStr(_ buf: inout Data, _ key: String, _ val: String) {
+            appendStr(&buf, key)
+            appendU32(&buf, 8)
+            appendStr(&buf, val)
+        }
+        func kvU32(_ buf: inout Data, _ key: String, _ val: UInt32) {
+            appendStr(&buf, key)
+            appendU32(&buf, 4)
+            appendU32(&buf, val)
+        }
+        func kvF32(_ buf: inout Data, _ key: String, _ val: Float) {
+            appendStr(&buf, key)
+            appendU32(&buf, 6)
+            appendF32(&buf, val)
+        }
+
+        var hdr = Data("GGUF".utf8)
+        appendU32(&hdr, 3)
+        appendU64(&hdr, UInt64(specs.count))
+        appendU64(&hdr, 14)
+
+        kvStr(&hdr, "general.architecture", "bert")
+        kvStr(&hdr, "general.name", "swift-synthetic-bert")
+        kvU32(&hdr, "bert.block_count", 1)
+        kvU32(&hdr, "bert.context_length", 16)
+        kvU32(&hdr, "bert.embedding_length", 8)
+        kvU32(&hdr, "bert.feed_forward_length", 16)
+        kvU32(&hdr, "bert.attention.head_count", 2)
+        kvF32(&hdr, "bert.attention.layer_norm_epsilon", 1e-12)
+        kvU32(&hdr, "bert.pooling_type", 1)
+        kvU32(&hdr, "tokenizer.ggml.cls_token_id", 2)
+        kvU32(&hdr, "tokenizer.ggml.seperator_token_id", 3)
+        kvU32(&hdr, "tokenizer.ggml.unknown_token_id", 1)
+        kvU32(&hdr, "tokenizer.ggml.padding_token_id", 0)
+
+        appendStr(&hdr, "tokenizer.ggml.tokens")
+        appendU32(&hdr, 9)
+        appendU32(&hdr, 8)
+        appendU64(&hdr, UInt64(vocab.count))
+        for tok in vocab {
+            appendStr(&hdr, tok)
+        }
+
+        var tensorData = Data()
+        for (sIdx, spec) in specs.enumerated() {
+            while tensorData.count % 32 != 0 {
+                tensorData.append(0)
+            }
+            let relOff = UInt64(tensorData.count)
+            appendStr(&hdr, spec.name)
+            appendU32(&hdr, UInt32(spec.dims.count))
+            var count = 1
+            for d in spec.dims {
+                appendU64(&hdr, UInt64(d))
+                count *= d
+            }
+            appendU32(&hdr, 0) // F32
+            appendU64(&hdr, relOff)
+
+            let isNormW = spec.name.hasSuffix("norm.weight")
+            let isBias = spec.name.hasSuffix(".bias")
+            for k in 0 ..< count {
+                let val: Float = isNormW ? 1.0 : (isBias ? 0.0 : Float(0.05 * sin(Double(sIdx * 37 + k))))
+                appendF32(&tensorData, val)
+            }
+        }
+
+        while hdr.count % 32 != 0 {
+            hdr.append(0)
+        }
+        var full = hdr
+        full.append(tensorData)
+        try full.write(to: url)
     }
 }
