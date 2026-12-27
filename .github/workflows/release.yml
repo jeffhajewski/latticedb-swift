@@ -1,0 +1,220 @@
+name: Release Swift Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semantic version to release (e.g. 0.23.0)"
+        required: true
+        type: string
+      core_ref:
+        description: "latticedb git ref/tag (defaults to v<version> if present, else main)"
+        required: false
+        default: ""
+        type: string
+  repository_dispatch:
+    types: [latticedb-release]
+
+permissions:
+  contents: write
+
+env:
+  ZIG_VERSION: "0.16.0"
+
+jobs:
+  release:
+    name: Build Multi-Platform XCFramework & Publish SwiftPM Release
+    runs-on: macos-15
+
+    steps:
+      - name: Resolve version and core ref
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version || github.event.client_payload.version }}
+          INPUT_CORE_REF: ${{ inputs.core_ref || github.event.client_payload.core_ref }}
+        run: |
+          RAW="${INPUT_VERSION#v}"
+          if ! [[ "${RAW}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version '${INPUT_VERSION}' (expected X.Y.Z)"
+            exit 1
+          fi
+          TAG="v${RAW}"
+
+          if [[ -n "${INPUT_CORE_REF}" ]]; then
+            CORE_REF="${INPUT_CORE_REF}"
+          elif git ls-remote --exit-code --tags https://github.com/jeffhajewski/latticedb.git "refs/tags/${TAG}" >/dev/null 2>&1; then
+            CORE_REF="${TAG}"
+          else
+            CORE_REF="main"
+          fi
+
+          echo "version=${RAW}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "core_ref=${CORE_REF}" >> "${GITHUB_OUTPUT}"
+          echo "Releasing LatticeDB Swift ${TAG} against jeffhajewski/latticedb@${CORE_REF}"
+
+      - name: Checkout latticedb-swift
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          path: latticedb-swift
+
+      - name: Checkout latticedb core
+        uses: actions/checkout@v4
+        with:
+          repository: jeffhajewski/latticedb
+          ref: ${{ steps.meta.outputs.core_ref }}
+          path: latticedb
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build universal macOS + iOS + iOS Simulator XCFramework
+        run: |
+          ./latticedb/scripts/build_xcframework.sh --optimize ReleaseFast --out-dir "${RUNNER_TEMP}/xcf"
+          XCF="${RUNNER_TEMP}/xcf/LatticeDBCore.xcframework"
+          test -f "${XCF}/Info.plist"
+          test -d "${XCF}/macos-arm64_x86_64"
+          test -d "${XCF}/ios-arm64"
+          test -d "${XCF}/ios-arm64_x86_64-simulator"
+
+          mkdir -p latticedb-swift/Artifacts
+          rm -rf latticedb-swift/Artifacts/LatticeDBCore.xcframework
+          cp -R "${XCF}" latticedb-swift/Artifacts/LatticeDBCore.xcframework
+
+      - name: Run Swift 6 test suite against release XCFramework
+        working-directory: latticedb-swift
+        env:
+          LATTICE_LOCAL_XCFRAMEWORK: "1"
+        run: swift test
+
+      - name: Package XCFramework zip and compute SwiftPM checksum
+        id: archive
+        working-directory: latticedb-swift
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent \
+            Artifacts/LatticeDBCore.xcframework \
+            dist/LatticeDBCore.xcframework.zip
+          CHECKSUM="$(swift package compute-checksum dist/LatticeDBCore.xcframework.zip)"
+          echo "${CHECKSUM}  LatticeDBCore.xcframework.zip" > dist/LatticeDBCore.xcframework.zip.sha256
+          echo "checksum=${CHECKSUM}" >> "${GITHUB_OUTPUT}"
+          echo "Computed SwiftPM checksum: ${CHECKSUM}"
+
+      - name: Update Package.swift binaryTarget URL and checksum, commit, and tag
+        working-directory: latticedb-swift
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          CHECKSUM: ${{ steps.archive.outputs.checksum }}
+          REPO: ${{ github.repository }}
+        run: |
+          ASSET_URL="https://github.com/${REPO}/releases/download/${TAG}/LatticeDBCore.xcframework.zip"
+          python3 scripts/update_package_manifest.py \
+            --url "${ASSET_URL}" \
+            --checksum "${CHECKSUM}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Package.swift
+          if ! git diff --cached --quiet; then
+            git commit -m "Release ${TAG}"
+            git push origin HEAD:main
+          fi
+
+          git tag -fa "${TAG}" -m "LatticeDB Swift ${TAG}"
+          git push origin "refs/tags/${TAG}" --force
+
+      - name: Publish GitHub Release with XCFramework binary asset
+        working-directory: latticedb-swift
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          CORE_REF: ${{ steps.meta.outputs.core_ref }}
+          CHECKSUM: ${{ steps.archive.outputs.checksum }}
+          REPO: ${{ github.repository }}
+        run: |
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          ## LatticeDB Swift ${TAG}
+
+          Prebuilt universal \`LatticeDBCore.xcframework\` (macOS \`arm64\` + \`x86_64\`, iOS \`arm64\`, iOS Simulator \`arm64\` + \`x86_64\`) built from \`jeffhajewski/latticedb@${CORE_REF}\`.
+
+          ### Swift Package Manager
+          \`\`\`swift
+          .package(url: "https://github.com/${REPO}.git", from: "${VERSION}")
+          \`\`\`
+
+          - **Binary Asset:** \`LatticeDBCore.xcframework.zip\`
+          - **SwiftPM SHA-256 Checksum:** \`${CHECKSUM}\`
+          EOF
+
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/LatticeDBCore.xcframework.zip \
+              dist/LatticeDBCore.xcframework.zip.sha256 \
+              --clobber --repo "${REPO}"
+            gh release edit "${TAG}" \
+              --title "LatticeDB Swift ${TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              --draft=false \
+              --repo "${REPO}"
+          else
+            gh release create "${TAG}" \
+              dist/LatticeDBCore.xcframework.zip \
+              dist/LatticeDBCore.xcframework.zip.sha256 \
+              --title "LatticeDB Swift ${TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              --verify-tag \
+              --repo "${REPO}"
+          fi
+
+      - name: End-to-end external SwiftPM consumer verification
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          SMOKE_DIR="${RUNNER_TEMP}/swiftpm-consumer-smoke"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}/Sources/SmokeApp"
+
+          cat > "${SMOKE_DIR}/Package.swift" <<EOF
+          // swift-tools-version: 6.0
+          import PackageDescription
+
+          let package = Package(
+              name: "SmokeApp",
+              platforms: [.macOS(.v13)],
+              dependencies: [
+                  .package(url: "https://github.com/${REPO}.git", exact: "${VERSION}")
+              ],
+              targets: [
+                  .executableTarget(
+                      name: "SmokeApp",
+                      dependencies: [
+                          .product(name: "LatticeDB", package: "latticedb-swift")
+                      ]
+                  )
+              ]
+          )
+          EOF
+
+          cat > "${SMOKE_DIR}/Sources/SmokeApp/main.swift" <<'EOF'
+          import LatticeDB
+
+          let db = try Database.inMemory()
+          defer { try? db.close() }
+          try db.query("CREATE (:Smoke {ok: true})")
+          let rows = try db.query("MATCH (s:Smoke) RETURN s.ok AS ok")
+          guard rows.count == 1, rows.rows[0]["ok"] == .bool(true) else {
+              fatalError("Unexpected smoke query output: \(rows.rows)")
+          }
+          print("SwiftPM external consumer check passed (engine v\(Database.version))")
+          EOF
+
+          unset LATTICE_LOCAL_XCFRAMEWORK
+          swift run --package-path "${SMOKE_DIR}"

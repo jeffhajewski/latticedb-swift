@@ -17,7 +17,27 @@ Native Swift 6 client for **[LatticeDB](https://latticedb.org)** — an embedded
 - **Declarative `AutoEmbedder` & Durable Changefeed**: Background or manual `syncOnce()` vector indexing (with batched `LocalEmbedder` support) and built-in feedback-loop prevention.
 - **Built-In Engine Observability**: Microsecond latency histograms (`p50`/`p95`/`p99`/`max`), slow-query flight recorder, structured `db.metrics()`, and Prometheus/OpenMetrics `db.metricsPrometheus()`.
 
-## Local Setup (with sibling `latticedb` checkout)
+## Installation (Swift Package Manager)
+
+Add `latticedb-swift` to your `Package.swift` dependencies (or in Xcode via **File → Add Package Dependencies…**):
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0"),
+],
+targets: [
+    .target(
+        name: "YourTarget",
+        dependencies: [
+            .product(name: "LatticeDB", package: "latticedb-swift"),
+        ]
+    ),
+]
+```
+
+Tagged releases download a prebuilt universal `LatticeDBCore.xcframework.zip` (macOS `arm64` + `x86_64`, iOS `arm64`, and iOS Simulator `arm64` + `x86_64`) verified by SwiftPM SHA-256 checksum — no Zig installation required for consumers.
+
+## Local Development (with sibling `latticedb` checkout)
 
 1. Stage or build `LatticeDBCore.xcframework` from your sibling `../latticedb` checkout:
    ```bash
@@ -25,9 +45,9 @@ Native Swift 6 client for **[LatticeDB](https://latticedb.org)** — an embedded
    ```
    *(To cross-compile universal macOS + iOS + iOS Simulator slices manually, run `../latticedb/scripts/build_xcframework.sh`.)*
 
-2. Build and run the Swift Testing suite:
+2. Build and run the Swift Testing suite against the local XCFramework:
    ```bash
-   swift test
+   LATTICE_LOCAL_XCFRAMEWORK=1 swift test
    ```
 
 ## Quick Start
@@ -111,13 +131,12 @@ let metrics = try db.metrics()
 print("Queries: \(metrics.queries.total), p95: \(metrics.latencies.query.p95Us) µs")
 ```
 
-## Publishing a Release Tag
+## Automated Release Workflow
 
-For tagged GitHub releases, zip `LatticeDBCore.xcframework`, compute its SwiftPM checksum with:
+Cutting a SwiftPM binary release is fully automated via [`.github/workflows/release.yml`](.github/workflows/release.yml). Trigger it from the GitHub Actions UI or via `gh`:
 
 ```bash
-ditto -c -k --sequesterRsrc --keepParent Artifacts/LatticeDBCore.xcframework LatticeDBCore.xcframework.zip
-swift package compute-checksum LatticeDBCore.xcframework.zip
+gh workflow run release.yml -R jeffhajewski/latticedb-swift -f version=0.23.0
 ```
 
-and point `.binaryTarget(name: "CLattice", url: "...", checksum: "...")` in `Package.swift` at the release asset.
+The workflow cross-compiles the universal macOS + iOS + iOS Simulator `LatticeDBCore.xcframework`, runs `swift test`, zips and computes the SwiftPM SHA-256 checksum, updates `Package.swift`, tags `v<version>`, publishes the GitHub Release asset, and verifies external SwiftPM consumption in a clean temporary package.

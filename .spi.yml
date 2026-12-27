@@ -1,0 +1,6 @@
+version: 1
+builder:
+  configs:
+    - documentation_targets: [LatticeDB]
+      platform: macos-spm
+    - platform: ios

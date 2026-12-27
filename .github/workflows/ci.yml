@@ -8,6 +8,7 @@ on:
 
 env:
   ZIG_VERSION: "0.16.0"
+  LATTICE_LOCAL_XCFRAMEWORK: "1"
 
 jobs:
   swift-test:
