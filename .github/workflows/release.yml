@@ -217,4 +217,7 @@ jobs:
           EOF
 
           unset LATTICE_LOCAL_XCFRAMEWORK
-          swift run --package-path "${SMOKE_DIR}"
+          # Build in release mode so SwiftPM does not embed the debug-only
+          # `com.apple.security.get-task-allow` ad-hoc entitlement, which AMFI
+          # kills (`SIGKILL` / exit 137) on headless GitHub Actions macOS 15 VMs.
+          swift run -c release --package-path "${SMOKE_DIR}"
