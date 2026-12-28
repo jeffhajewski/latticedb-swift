@@ -10,7 +10,7 @@ public final class Database: @unchecked Sendable {
 
     /// Returns the native LatticeDB engine version string.
     public static var version: String {
-        guard let ptr = lattice_version() else { return "0.22.1" }
+        guard let ptr = lattice_version() else { return "0.23.0" }
         return String(cString: ptr)
     }
 

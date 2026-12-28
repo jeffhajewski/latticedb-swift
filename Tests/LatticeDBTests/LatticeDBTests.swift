@@ -6,7 +6,7 @@ import Testing
 struct LatticeDBTests {
     @Test("CRUD, Cypher packed queries, nested properties, and serialization round-trip")
     func crudCypherAndSerialize() throws {
-        #expect(Database.version == "0.22.1")
+        #expect(Database.version == "0.23.0")
         let db = try Database.inMemory()
         defer { try? db.close() }
 
