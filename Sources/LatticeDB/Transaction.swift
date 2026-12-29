@@ -230,6 +230,183 @@ public final class Transaction {
         }
     }
 
+    /// O(1) zero-float-copy existence check reporting whether `nodeID` currently holds a vector under `key`.
+    public func hasVector(nodeID: NodeID, key: String = "embedding") throws -> Bool {
+        let h = try requireOpen()
+        var hasVec = false
+        try key.withCString { cKey in
+            try checkLatticeError(lattice_node_has_vector(h, nodeID, cKey, &hasVec))
+        }
+        return hasVec
+    }
+
+    // MARK: - Keyed Upsert, Temporal Relationships & Provenance Closure
+
+    /// O(1) idempotent node create-or-update backed by a declared `(label, keyProperty)` equality index.
+    @discardableResult
+    public func upsertNodeByKey(
+        label: String,
+        keyProperty: String,
+        keyValue: PropertyValue,
+        properties: [String: PropertyValue] = [:]
+    ) throws -> UpsertNodeResult {
+        let h = try requireOpen()
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            let cLabel = arena.allocCString(label)
+            let cKeyProp = arena.allocCString(keyProperty)
+            var cKeyVal = arena.makeValue(keyValue)
+            let (cPropsPtr, propCount) = arena.allocPropertyEntries(properties)
+            var nodeID: lattice_node_id = 0
+            var created = false
+            try withUnsafePointer(to: &cKeyVal) { keyValPtr in
+                try checkLatticeError(
+                    lattice_node_upsert_by_key(
+                        h,
+                        cLabel,
+                        cKeyProp,
+                        keyValPtr,
+                        cPropsPtr,
+                        propCount,
+                        &nodeID,
+                        &created
+                    )
+                )
+            }
+            return UpsertNodeResult(nodeID: nodeID, created: created)
+        }
+    }
+
+    /// Asserts a SQL:2011-style functional temporal relationship, automatically closing superseded
+    /// active outgoing edges of `options.type` and optionally coalescing duplicate active targets.
+    @discardableResult
+    public func assertTemporalEdge(_ options: TemporalEdgeOptions) throws -> TemporalEdgeResult {
+        let h = try requireOpen()
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            let (cPropsPtr, propCount) = arena.allocPropertyEntries(options.properties)
+            var cOpts = lattice_temporal_edge_options()
+            cOpts.struct_size = MemoryLayout<lattice_temporal_edge_options>.size
+            cOpts.source_id = options.sourceID
+            cOpts.target_id = options.targetID
+            cOpts.edge_type = arena.allocCString(options.type)
+            cOpts.valid_from_ms = options.validFromMilliseconds
+            cOpts.properties = cPropsPtr
+            cOpts.property_count = propCount
+            cOpts.disable_supersede_active = !options.supersedeActive
+            cOpts.disable_coalesce_same_target = !options.coalesceSameTarget
+            if !options.validFromKey.isEmpty {
+                cOpts.valid_from_key = arena.allocCString(options.validFromKey)
+            }
+            if !options.validToKey.isEmpty {
+                cOpts.valid_to_key = arena.allocCString(options.validToKey)
+            }
+
+            var edgeID: lattice_edge_id = 0
+            var superseded: UInt32 = 0
+            try withUnsafePointer(to: &cOpts) { optsPtr in
+                try checkLatticeError(
+                    lattice_edge_assert_temporal(h, optsPtr, &edgeID, &superseded)
+                )
+            }
+            return TemporalEdgeResult(edgeID: edgeID, supersededCount: superseded)
+        }
+    }
+
+    /// Convenience overload for `assertTemporalEdge(_:)`.
+    @discardableResult
+    public func assertTemporalEdge(
+        from sourceID: NodeID,
+        to targetID: NodeID,
+        type: String,
+        validFromMilliseconds: Int64,
+        properties: [String: PropertyValue] = [:],
+        supersedeActive: Bool = true,
+        coalesceSameTarget: Bool = true,
+        validFromKey: String = "valid_from",
+        validToKey: String = "valid_to"
+    ) throws -> TemporalEdgeResult {
+        try assertTemporalEdge(
+            TemporalEdgeOptions(
+                from: sourceID,
+                to: targetID,
+                type: type,
+                validFromMilliseconds: validFromMilliseconds,
+                properties: properties,
+                supersedeActive: supersedeActive,
+                coalesceSameTarget: coalesceSameTarget,
+                validFromKey: validFromKey,
+                validToKey: validToKey
+            )
+        )
+    }
+
+    /// Transitively invalidates or hard-deletes `rootNodeIDs`, their child chunks, and downstream
+    /// derived provenance nodes whose supporting evidence is fully invalidated.
+    @discardableResult
+    public func forgetClosure(
+        rootNodeIDs: [NodeID],
+        options: ForgetClosureOptions = ForgetClosureOptions()
+    ) throws -> ForgetClosureStats {
+        let h = try requireOpen()
+        guard !rootNodeIDs.isEmpty else {
+            return ForgetClosureStats(rootsProcessed: 0, derivedAffected: 0)
+        }
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            var cOpts = lattice_forget_closure_options()
+            cOpts.struct_size = MemoryLayout<lattice_forget_closure_options>.size
+            cOpts.mode = lattice_forget_mode(options.mode.rawValue)
+
+            if let childTypes = options.childEdgeTypes {
+                cOpts.use_custom_child_edge_types = true
+                cOpts.child_edge_type_count = childTypes.count
+                if !childTypes.isEmpty {
+                    let ptrs: [UnsafePointer<CChar>?] = childTypes.map { Optional(arena.allocCString($0)) }
+                    cOpts.child_edge_types = arena.allocBuffer(ptrs)
+                }
+            }
+            if let provTypes = options.provenanceEdgeTypes {
+                cOpts.use_custom_provenance_edge_types = true
+                cOpts.provenance_edge_type_count = provTypes.count
+                if !provTypes.isEmpty {
+                    let ptrs: [UnsafePointer<CChar>?] = provTypes.map { Optional(arena.allocCString($0)) }
+                    cOpts.provenance_edge_types = arena.allocBuffer(ptrs)
+                }
+            }
+            if let preserve = options.preserveProperty, !preserve.isEmpty {
+                cOpts.preserve_property = arena.allocCString(preserve)
+            }
+            if !options.removeLabels.isEmpty {
+                let ptrs: [UnsafePointer<CChar>?] = options.removeLabels.map { Optional(arena.allocCString($0)) }
+                cOpts.remove_labels = arena.allocBuffer(ptrs)
+                cOpts.remove_label_count = options.removeLabels.count
+            }
+            if let ts = options.timestampMilliseconds {
+                cOpts.has_timestamp_ms = true
+                cOpts.timestamp_ms = ts
+            }
+
+            var rootsProcessed: UInt32 = 0
+            var derivedAffected: UInt32 = 0
+            try rootNodeIDs.withUnsafeBufferPointer { rootsBuf in
+                try withUnsafePointer(to: &cOpts) { optsPtr in
+                    try checkLatticeError(
+                        lattice_forget_closure(
+                            h,
+                            rootsBuf.baseAddress,
+                            rootsBuf.count,
+                            optsPtr,
+                            &rootsProcessed,
+                            &derivedAffected
+                        )
+                    )
+                }
+            }
+            return ForgetClosureStats(rootsProcessed: rootsProcessed, derivedAffected: derivedAffected)
+        }
+    }
+
     // MARK: - Edges
 
     @discardableResult
@@ -458,6 +635,82 @@ public final class Transaction {
     public func retrieveContext(options: ContextOptions) throws -> ContextResult {
         let h = try requireOpen()
         return try runRetrieveContext(handle: h, isTxn: true, options: options)
+    }
+
+    /// Runs a pre-filtered HNSW vector similarity search inside this transaction snapshot.
+    public func vectorSearchFiltered(
+        queryVector: [Float],
+        filterProperty: String,
+        filterValue: PropertyValue,
+        label: String? = nil,
+        vectorProperty: String? = nil,
+        k: UInt32 = 10,
+        efSearch: UInt16 = 0
+    ) throws -> [VectorSearchResult] {
+        let h = try requireOpen()
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            let cLabel = (label?.isEmpty == false) ? arena.allocCString(label!) : nil
+            let cVecProp = (vectorProperty?.isEmpty == false) ? arena.allocCString(vectorProperty!) : nil
+            let cFilterProp = arena.allocCString(filterProperty)
+            var cFilterVal = arena.makeValue(filterValue)
+            var resPtr: OpaquePointer?
+            try queryVector.withUnsafeBufferPointer { vecBuf in
+                try withUnsafePointer(to: &cFilterVal) { valPtr in
+                    try checkLatticeError(
+                        lattice_vector_search_filtered_txn(
+                            h,
+                            cLabel,
+                            cVecProp,
+                            vecBuf.baseAddress,
+                            UInt32(vecBuf.count),
+                            k,
+                            efSearch,
+                            cFilterProp,
+                            valPtr,
+                            &resPtr
+                        )
+                    )
+                }
+            }
+            return try database.decodeVectorResult(resPtr)
+        }
+    }
+
+    /// Runs a pre-filtered BM25 full-text search inside this transaction snapshot.
+    public func ftsSearchFiltered(
+        label: String,
+        property: String,
+        query: String,
+        filterProperty: String,
+        filterValue: PropertyValue,
+        limit: UInt32 = 10
+    ) throws -> [FTSSearchResult] {
+        let h = try requireOpen()
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            let cLabel = arena.allocCString(label)
+            let cProp = arena.allocCString(property)
+            let cQuery = arena.allocCString(query)
+            let cFilterProp = arena.allocCString(filterProperty)
+            var cFilterVal = arena.makeValue(filterValue)
+            var resPtr: OpaquePointer?
+            try withUnsafePointer(to: &cFilterVal) { valPtr in
+                try checkLatticeError(
+                    lattice_fts_search_filtered_txn(
+                        h,
+                        cLabel,
+                        cProp,
+                        cQuery,
+                        limit,
+                        cFilterProp,
+                        valPtr,
+                        &resPtr
+                    )
+                )
+            }
+            return try database.decodeFTSResult(resPtr)
+        }
     }
 
     /// Resolves an entity surface form across exact/folded, alias, fuzzy, and semantic vector tiers,

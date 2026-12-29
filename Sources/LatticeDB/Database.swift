@@ -10,7 +10,7 @@ public final class Database: @unchecked Sendable {
 
     /// Returns the native LatticeDB engine version string.
     public static var version: String {
-        guard let ptr = lattice_version() else { return "0.23.0" }
+        guard let ptr = lattice_version() else { return "0.24.0" }
         return String(cString: ptr)
     }
 
@@ -24,9 +24,27 @@ public final class Database: @unchecked Sendable {
     public static func open(path: String, options: OpenOptions = OpenOptions()) throws -> Database {
         var cOpts = makeOpenOptionsV5(options)
         var dbPtr: OpaquePointer?
-        let rc = path.withCString { cPath in
-            withUnsafePointer(to: &cOpts) { optsPtr in
-                lattice_open_v5(cPath, optsPtr, &dbPtr)
+        let rc: lattice_error
+        if let key = options.encryptionKey {
+            let keyBytes = Array(key.utf8)
+            var sentinel: UInt8 = 0
+            rc = path.withCString { cPath in
+                withUnsafePointer(to: &cOpts) { optsPtr in
+                    if keyBytes.isEmpty {
+                        return withUnsafePointer(to: &sentinel) { keyPtr in
+                            lattice_open_encrypted(cPath, keyPtr, 0, optsPtr, &dbPtr)
+                        }
+                    }
+                    return keyBytes.withUnsafeBufferPointer { keyBuf in
+                        lattice_open_encrypted(cPath, keyBuf.baseAddress, keyBuf.count, optsPtr, &dbPtr)
+                    }
+                }
+            }
+        } else {
+            rc = path.withCString { cPath in
+                withUnsafePointer(to: &cOpts) { optsPtr in
+                    lattice_open_v5(cPath, optsPtr, &dbPtr)
+                }
             }
         }
         try checkLatticeError(rc)
@@ -340,7 +358,48 @@ public final class Database: @unchecked Sendable {
         return try decodeVectorResult(resPtr)
     }
 
-    private func decodeVectorResult(_ resPtr: OpaquePointer?) throws -> [VectorSearchResult] {
+    /// Runs a pre-filtered HNSW vector similarity search pushing `filterProperty == filterValue`
+    /// directly into HNSW traversal so multi-tenant or scoped queries never suffer top-K post-filter starvation.
+    public func vectorSearchFiltered(
+        queryVector: [Float],
+        filterProperty: String,
+        filterValue: PropertyValue,
+        label: String? = nil,
+        vectorProperty: String? = nil,
+        k: UInt32 = 10,
+        efSearch: UInt16 = 0
+    ) throws -> [VectorSearchResult] {
+        let h = try requireHandle()
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            let cLabel = (label?.isEmpty == false) ? arena.allocCString(label!) : nil
+            let cVecProp = (vectorProperty?.isEmpty == false) ? arena.allocCString(vectorProperty!) : nil
+            let cFilterProp = arena.allocCString(filterProperty)
+            var cFilterVal = arena.makeValue(filterValue)
+            var resPtr: OpaquePointer?
+            try queryVector.withUnsafeBufferPointer { vecBuf in
+                try withUnsafePointer(to: &cFilterVal) { valPtr in
+                    try checkLatticeError(
+                        lattice_vector_search_filtered(
+                            h,
+                            cLabel,
+                            cVecProp,
+                            vecBuf.baseAddress,
+                            UInt32(vecBuf.count),
+                            k,
+                            efSearch,
+                            cFilterProp,
+                            valPtr,
+                            &resPtr
+                        )
+                    )
+                }
+            }
+            return try decodeVectorResult(resPtr)
+        }
+    }
+
+    func decodeVectorResult(_ resPtr: OpaquePointer?) throws -> [VectorSearchResult] {
         guard let res = resPtr else { return [] }
         defer { lattice_vector_result_free(res) }
         let count = lattice_vector_result_count(res)
@@ -417,7 +476,44 @@ public final class Database: @unchecked Sendable {
         return try decodeFTSResult(resPtr)
     }
 
-    private func decodeFTSResult(_ resPtr: OpaquePointer?) throws -> [FTSSearchResult] {
+    /// Runs a pre-filtered BM25 full-text search pushing `filterProperty == filterValue`
+    /// directly into posting-list TopK evaluation.
+    public func ftsSearchFiltered(
+        label: String,
+        property: String,
+        query: String,
+        filterProperty: String,
+        filterValue: PropertyValue,
+        limit: UInt32 = 10
+    ) throws -> [FTSSearchResult] {
+        let h = try requireHandle()
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            let cLabel = arena.allocCString(label)
+            let cProp = arena.allocCString(property)
+            let cQuery = arena.allocCString(query)
+            let cFilterProp = arena.allocCString(filterProperty)
+            var cFilterVal = arena.makeValue(filterValue)
+            var resPtr: OpaquePointer?
+            try withUnsafePointer(to: &cFilterVal) { valPtr in
+                try checkLatticeError(
+                    lattice_fts_search_filtered(
+                        h,
+                        cLabel,
+                        cProp,
+                        cQuery,
+                        limit,
+                        cFilterProp,
+                        valPtr,
+                        &resPtr
+                    )
+                )
+            }
+            return try decodeFTSResult(resPtr)
+        }
+    }
+
+    func decodeFTSResult(_ resPtr: OpaquePointer?) throws -> [FTSSearchResult] {
         guard let res = resPtr else { return [] }
         defer { lattice_fts_result_free(res) }
         let count = lattice_fts_result_count(res)

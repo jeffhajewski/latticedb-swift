@@ -6,7 +6,7 @@ import Testing
 struct LatticeDBTests {
     @Test("CRUD, Cypher packed queries, nested properties, and serialization round-trip")
     func crudCypherAndSerialize() throws {
-        #expect(Database.version == "0.23.0")
+        #expect(Database.version == "0.24.0")
         let db = try Database.inMemory()
         defer { try? db.close() }
 
@@ -559,6 +559,177 @@ struct LatticeDBTests {
         #expect(pastMsgs[0].role == "user")
         #expect(try chat.recall("Migrating").nodes.count >= 1)
         #expect(try chat.clear() == 2)
+    }
+
+    @Test("v0.24.0 encrypted vaults, keyed upsert, temporal supersession, provenance closure, filtered search, and CSR analytics")
+    func v024EncryptedVaultsTemporalProvenanceFilteredSearchAndCSR() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("latticedb-024-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let vaultPath = tmpDir.appendingPathComponent("vault.ltdb").path
+
+        // 1. XChaCha20-Poly1305 AEAD encrypted vault creation & persistence
+        do {
+            let vault = try Database.open(
+                path: vaultPath,
+                options: OpenOptions(
+                    create: true,
+                    enableVectors: true,
+                    vectorDimensions: 4,
+                    encryptionKey: "swift-vault-secret-2026"
+                )
+            )
+            defer { try? vault.close() }
+
+            try vault.createNodePropertyIndex(label: "Entity", property: "key")
+            try vault.createNodePropertyIndex(label: "Chunk", property: "tenant")
+            try vault.createNodeFTSIndex(label: "Chunk", property: "text")
+
+            try vault.write { txn in
+                // O(1) keyed upsert
+                let u1 = try txn.upsertNodeByKey(
+                    label: "Entity",
+                    keyProperty: "key",
+                    keyValue: "alice",
+                    properties: ["name": "Alice", "role": "Engineer"]
+                )
+                #expect(u1.created == true)
+                let u2 = try txn.upsertNodeByKey(
+                    label: "Entity",
+                    keyProperty: "key",
+                    keyValue: "alice",
+                    properties: ["role": "Principal Engineer"]
+                )
+                #expect(u2.created == false)
+                #expect(u2.nodeID == u1.nodeID)
+
+                let acme = try txn.upsertNodeByKey(
+                    label: "Entity",
+                    keyProperty: "key",
+                    keyValue: "acme",
+                    properties: ["name": "Acme"]
+                )
+                let beta = try txn.upsertNodeByKey(
+                    label: "Entity",
+                    keyProperty: "key",
+                    keyValue: "beta",
+                    properties: ["name": "Beta"]
+                )
+
+                // SQL:2011 temporal relationship supersession
+                let e1 = try txn.assertTemporalEdge(
+                    from: u1.nodeID,
+                    to: acme.nodeID,
+                    type: "WORKS_AT",
+                    validFromMilliseconds: 1000,
+                    properties: ["title": "IC"]
+                )
+                #expect(e1.supersededCount == 0)
+
+                let e2 = try txn.assertTemporalEdge(
+                    from: u1.nodeID,
+                    to: beta.nodeID,
+                    type: "WORKS_AT",
+                    validFromMilliseconds: 2000,
+                    properties: ["title": "Lead"]
+                )
+                #expect(e2.supersededCount == 1)
+
+                // Multi-tenant chunks + hasVector probe
+                let cA = try txn.createNode(
+                    labels: ["Chunk"],
+                    properties: ["tenant": "tenant-a", "text": "quantum resistant storage vaults", "valid_from": 1500]
+                )
+                let cB = try txn.createNode(
+                    labels: ["Chunk"],
+                    properties: ["tenant": "tenant-b", "text": "quantum resistant storage vaults", "valid_from": 2500]
+                )
+                #expect(try txn.hasVector(nodeID: cA.id) == false)
+                try txn.setVector(nodeID: cA.id, vector: [1.0, 0.0, 0.0, 0.0])
+                try txn.setVector(nodeID: cB.id, vector: [1.0, 0.0, 0.0, 0.0])
+                #expect(try txn.hasVector(nodeID: cA.id) == true)
+
+                // Provenance closure invalidation: doc -[:HAS_CHUNK]-> chunk <-[:DERIVED_FROM]- fact
+                let doc = try txn.createNode(labels: ["Document"], properties: ["uri": "doc://1"])
+                let chunk = try txn.createNode(labels: ["DocChunk"], properties: ["body": "raw"])
+                let fact = try txn.createNode(labels: ["DerivedFact"], properties: ["claim": "derived"])
+                _ = try txn.createEdge(from: doc.id, to: chunk.id, type: "HAS_CHUNK")
+                _ = try txn.createEdge(from: fact.id, to: chunk.id, type: "DERIVED_FROM")
+
+                let forgetStats = try txn.forgetClosure(
+                    rootNodeIDs: [doc.id],
+                    options: ForgetClosureOptions(mode: .hardDelete)
+                )
+                #expect(forgetStats.rootsProcessed == 1)
+                #expect(forgetStats.derivedAffected == 2)
+                #expect(try txn.nodeExists(id: doc.id) == false)
+                #expect(try txn.nodeExists(id: chunk.id) == false)
+                #expect(try txn.nodeExists(id: fact.id) == false)
+            }
+        }
+
+        // Wrong key or unencrypted open must fail with corruption/auth error
+        let rawBytes = try Data(contentsOf: URL(fileURLWithPath: vaultPath))
+        #expect(!String(decoding: rawBytes, as: UTF8.self).contains("Principal Engineer"))
+        #expect(throws: LatticeError.self) {
+            _ = try Database.open(
+                path: vaultPath,
+                options: OpenOptions(readOnly: true, encryptionKey: "wrong-passphrase")
+            )
+        }
+
+        // Reopen encrypted vault and run pre-filtered search, windowed retrieveContext v4, and CSR analytics
+        let reopened = try Database.open(
+            path: vaultPath,
+            options: OpenOptions(readOnly: true, encryptionKey: "swift-vault-secret-2026")
+        )
+        defer { try? reopened.close() }
+
+        let asOf1500 = try reopened.query(
+            "MATCH (:Entity {key: 'alice'})-[:WORKS_AT]->(c:Entity) AS OF 1500 RETURN c.key AS k"
+        )
+        #expect(asOf1500.rows.map { $0["k"] } == [.string("acme")])
+
+        let vecFiltered = try reopened.vectorSearchFiltered(
+            queryVector: [1.0, 0.0, 0.0, 0.0],
+            filterProperty: "tenant",
+            filterValue: "tenant-b",
+            k: 5
+        )
+        #expect(vecFiltered.count == 1)
+
+        let ftsFiltered = try reopened.ftsSearchFiltered(
+            label: "Chunk",
+            property: "text",
+            query: "quantum vaults",
+            filterProperty: "tenant",
+            filterValue: "tenant-a",
+            limit: 5
+        )
+        #expect(ftsFiltered.count == 1)
+
+        let ctxV4 = try reopened.retrieveContext(
+            options: ContextOptions(
+                query: "quantum vaults",
+                ftsLabel: "Chunk",
+                ftsProperty: "text",
+                windowStartMilliseconds: 1000,
+                windowEndMilliseconds: 2000,
+                windowStrict: true,
+                filterProperty: "tenant",
+                filterValue: "tenant-a"
+            )
+        )
+        #expect(ctxV4.nodes.count == 1)
+        #expect(ctxV4.nodes[0].properties["tenant"] == .string("tenant-a"))
+
+        // Built-in CSR graph analytics procedures
+        let pr = try reopened.query("CALL algo.pageRank() YIELD nodeId, score RETURN count(nodeId) AS n")
+        #expect((pr.rows[0]["n"]?.intValue ?? 0) >= 3)
+        let leiden = try reopened.query("CALL algo.leiden() YIELD nodeId, communityId RETURN count(nodeId) AS n")
+        #expect((leiden.rows[0]["n"]?.intValue ?? 0) >= 3)
     }
 
     private static func writeSyntheticBertGGUF(to url: URL) throws {

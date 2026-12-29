@@ -142,6 +142,7 @@ public struct OpenOptions: Sendable, Equatable {
     public var vectorM: UInt16
     public var vectorEfConstruction: UInt16
     public var changefeedRetention: ChangefeedRetention
+    public var encryptionKey: String?
 
     public init(
         create: Bool = false,
@@ -158,7 +159,8 @@ public struct OpenOptions: Sendable, Equatable {
         vectorMetric: VectorMetric = .default,
         vectorM: UInt16 = 0,
         vectorEfConstruction: UInt16 = 0,
-        changefeedRetention: ChangefeedRetention = .default
+        changefeedRetention: ChangefeedRetention = .default,
+        encryptionKey: String? = nil
     ) {
         self.create = create
         self.readOnly = readOnly
@@ -175,6 +177,7 @@ public struct OpenOptions: Sendable, Equatable {
         self.vectorM = vectorM
         self.vectorEfConstruction = vectorEfConstruction
         self.changefeedRetention = changefeedRetention
+        self.encryptionKey = encryptionKey
     }
 }
 
@@ -248,6 +251,106 @@ public struct EdgeSpec: Sendable, Equatable {
 }
 
 public typealias BatchEdgeSpec = EdgeSpec
+
+/// Result returned by `Transaction.upsertNodeByKey`.
+public struct UpsertNodeResult: Sendable, Equatable {
+    public let nodeID: NodeID
+    public let created: Bool
+
+    public init(nodeID: NodeID, created: Bool) {
+        self.nodeID = nodeID
+        self.created = created
+    }
+}
+
+/// Options for SQL:2011 functional temporal relationship supersession (`Transaction.assertTemporalEdge`).
+public struct TemporalEdgeOptions: Sendable, Equatable {
+    public var sourceID: NodeID
+    public var targetID: NodeID
+    public var type: String
+    public var validFromMilliseconds: Int64
+    public var properties: [String: PropertyValue]
+    public var supersedeActive: Bool
+    public var coalesceSameTarget: Bool
+    public var validFromKey: String
+    public var validToKey: String
+
+    public init(
+        from sourceID: NodeID,
+        to targetID: NodeID,
+        type: String,
+        validFromMilliseconds: Int64,
+        properties: [String: PropertyValue] = [:],
+        supersedeActive: Bool = true,
+        coalesceSameTarget: Bool = true,
+        validFromKey: String = "valid_from",
+        validToKey: String = "valid_to"
+    ) {
+        self.sourceID = sourceID
+        self.targetID = targetID
+        self.type = type
+        self.validFromMilliseconds = validFromMilliseconds
+        self.properties = properties
+        self.supersedeActive = supersedeActive
+        self.coalesceSameTarget = coalesceSameTarget
+        self.validFromKey = validFromKey
+        self.validToKey = validToKey
+    }
+}
+
+/// Result returned by `Transaction.assertTemporalEdge`.
+public struct TemporalEdgeResult: Sendable, Equatable {
+    public let edgeID: EdgeID
+    public let supersededCount: UInt32
+
+    public init(edgeID: EdgeID, supersededCount: UInt32) {
+        self.edgeID = edgeID
+        self.supersededCount = supersededCount
+    }
+}
+
+/// Deletion mode for transitive provenance closure invalidation (`Transaction.forgetClosure`).
+public enum ForgetMode: UInt32, Sendable, Equatable {
+    case hardDelete = 0
+    case tombstone = 1
+}
+
+/// Options for transitive provenance cascade invalidation (`Transaction.forgetClosure`).
+public struct ForgetClosureOptions: Sendable, Equatable {
+    public var mode: ForgetMode
+    public var childEdgeTypes: [String]?
+    public var provenanceEdgeTypes: [String]?
+    public var preserveProperty: String?
+    public var removeLabels: [String]
+    public var timestampMilliseconds: Int64?
+
+    public init(
+        mode: ForgetMode = .tombstone,
+        childEdgeTypes: [String]? = nil,
+        provenanceEdgeTypes: [String]? = nil,
+        preserveProperty: String? = nil,
+        removeLabels: [String] = [],
+        timestampMilliseconds: Int64? = nil
+    ) {
+        self.mode = mode
+        self.childEdgeTypes = childEdgeTypes
+        self.provenanceEdgeTypes = provenanceEdgeTypes
+        self.preserveProperty = preserveProperty
+        self.removeLabels = removeLabels
+        self.timestampMilliseconds = timestampMilliseconds
+    }
+}
+
+/// Summary statistics returned by `Transaction.forgetClosure`.
+public struct ForgetClosureStats: Sendable, Equatable {
+    public let rootsProcessed: UInt32
+    public let derivedAffected: UInt32
+
+    public init(rootsProcessed: UInt32, derivedAffected: UInt32) {
+        self.rootsProcessed = rootsProcessed
+        self.derivedAffected = derivedAffected
+    }
+}
 
 /// Metadata and active hardware execution backend for a local GGUF embedding model.
 public struct LocalEmbedModelInfo: Sendable, Equatable {
@@ -425,6 +528,11 @@ public struct ContextOptions: Sendable, Equatable {
     public var recencyProperty: String?
     public var importanceProperty: String?
     public var importanceWeight: Double
+    public var windowStartMilliseconds: Int64?
+    public var windowEndMilliseconds: Int64?
+    public var windowStrict: Bool
+    public var filterProperty: String?
+    public var filterValue: PropertyValue?
 
     public init(
         query: String? = nil,
@@ -452,7 +560,12 @@ public struct ContextOptions: Sendable, Equatable {
         referenceTimeMilliseconds: Int64? = nil,
         recencyProperty: String? = nil,
         importanceProperty: String? = nil,
-        importanceWeight: Double = 0.0
+        importanceWeight: Double = 0.0,
+        windowStartMilliseconds: Int64? = nil,
+        windowEndMilliseconds: Int64? = nil,
+        windowStrict: Bool = false,
+        filterProperty: String? = nil,
+        filterValue: PropertyValue? = nil
     ) {
         self.query = query
         self.queryVector = queryVector
@@ -480,6 +593,11 @@ public struct ContextOptions: Sendable, Equatable {
         self.recencyProperty = recencyProperty
         self.importanceProperty = importanceProperty
         self.importanceWeight = importanceWeight
+        self.windowStartMilliseconds = windowStartMilliseconds
+        self.windowEndMilliseconds = windowEndMilliseconds
+        self.windowStrict = windowStrict
+        self.filterProperty = filterProperty
+        self.filterValue = filterValue
     }
 }
 

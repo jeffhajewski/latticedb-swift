@@ -15,7 +15,8 @@ Instead of stitching together SQLite + a vector store + a full-text engine + cus
 - **Property Graph** — labeled nodes, typed relationships, ordered indexes, multi-hop traversals (`*1..5`, `shortestPath`), and point-in-time temporal queries (`MATCH ... AS OF`).
 - **Vector Search & On-Device Embeddings** — native HNSW similarity search (`<=>`) plus a built-in GGUF BERT embedding and cross-encoder reranking engine accelerated by Apple `Accelerate` AMX and `Metal` GPU.
 - **Full-Text Search** — BM25 lexical ranking, phrases, prefixes, and typo-tolerant fuzzy search (`@@`).
-- **GraphRAG & Agent Primitives** — one-call Personalized PageRank context retrieval, microsecond Copy-on-Write branching (`fork` / `diff` / `mergeFork`), entity resolution, and durable event streams.
+- **GraphRAG & Agent Primitives** — one-call Personalized PageRank context retrieval, CSR graph analytics (`CALL algo.pageRank()`, `CALL algo.leiden()`), temporal relationship supersession, provenance closure invalidation, microsecond Copy-on-Write branching (`fork` / `diff` / `mergeFork`), entity resolution, and durable event streams.
+- **Zero-Dependency On-Disk Encryption** — full-database `XChaCha20-Poly1305` AEAD encryption at rest covering `.ltdb` pages, `-wal` frames, journals, and hot backups (`OpenOptions(encryptionKey: ...)`).
 
 ## What is `latticedb-swift`?
 
@@ -42,7 +43,7 @@ https://github.com/jeffhajewski/latticedb-swift.git
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0"),
+    .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0"),
 ],
 targets: [
     .target(
@@ -236,6 +237,45 @@ if !delta.isEmpty {
 }
 ```
 
+### Encrypted-at-Rest Vaults, Temporal Memory & CSR Graph Analytics
+
+Encrypt `.ltdb` files and WAL frames with `XChaCha20-Poly1305` AEAD, assert SQL:2011 temporal edges with automatic `valid_to` supersession, and run CSR community detection (`CALL algo.leiden()`) in Cypher:
+
+```swift
+let vault = try Database.open(
+    path: "vault.ltdb",
+    options: OpenOptions(create: true, encryptionKey: myKeychainSecret)
+)
+defer { try? vault.close() }
+
+try vault.createNodePropertyIndex(label: "Entity", property: "key")
+
+try vault.write { txn in
+    let alice = try txn.upsertNodeByKey(
+        label: "Entity",
+        keyProperty: "key",
+        keyValue: "user:alice",
+        properties: ["name": "Alice"]
+    )
+    let team = try txn.upsertNodeByKey(
+        label: "Entity",
+        keyProperty: "key",
+        keyValue: "team:core",
+        properties: ["name": "Core Storage"]
+    )
+    _ = try txn.assertTemporalEdge(
+        from: alice.nodeID,
+        to: team.nodeID,
+        type: "MEMBER_OF",
+        validFromMilliseconds: 1_735_000_000_000
+    )
+}
+
+let communities = try vault.query(
+    "CALL algo.leiden() YIELD nodeId, communityId RETURN communityId, count(nodeId) AS size"
+)
+```
+
 ---
 
 ## Benchmarks & How LatticeDB Compares
@@ -283,7 +323,7 @@ LatticeDB's 1M-vector figures below are measured on the same Apple M5 (`1M` 128-
 - **[Database Comparisons](https://docs.latticedb.org/comparisons/overview.html)** — Detailed trade-offs [vs SQLite](https://docs.latticedb.org/comparisons/vs-sqlite.html), [vs Neo4j](https://docs.latticedb.org/comparisons/vs-neo4j.html), [vs Vector Databases](https://docs.latticedb.org/comparisons/vs-vector-databases.html), and [vs Kùzu / LadybugDB](https://docs.latticedb.org/comparisons/vs-kuzu.html)
 - **[Benchmarks & Methodology](https://docs.latticedb.org/performance/benchmarks.html)** — Full percentile spreads and instructions to reproduce every benchmark from source
 - **[Live Browser Playground](https://latticedb.org/playground.html)** — Try Cypher, vector search, and GraphRAG live in your browser (1.9 MB WebAssembly engine, no install)
-- **[Core Engine Repository (`jeffhajewski/latticedb`)](https://github.com/jeffhajewski/latticedb)** — Zig storage engine, `lattice` CLI, `lattice studio`, `lattice mcp`, and Python / TypeScript / Go / Java SDKs
+- **[Core Engine Repository (`jeffhajewski/latticedb`)](https://github.com/jeffhajewski/latticedb)** — Zig storage engine, `lattice` CLI, `lattice studio`, `lattice mcp`, and Python / TypeScript / WebAssembly / Rust / Go / Java SDKs
 
 ---
 
@@ -299,7 +339,7 @@ LATTICE_LOCAL_XCFRAMEWORK=1 swift test # run the Swift 6 test suite locally
 Tagged SwiftPM binary releases are built and published automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 ```bash
-gh workflow run release.yml -R jeffhajewski/latticedb-swift -f version=0.23.0
+gh workflow run release.yml -R jeffhajewski/latticedb-swift -f version=0.24.0
 ```
 
 ## License

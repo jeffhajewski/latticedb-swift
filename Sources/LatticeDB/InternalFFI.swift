@@ -543,8 +543,8 @@ func runRetrieveContext(
 ) throws -> ContextResult {
     let arena = CValueArena()
     return try withExtendedLifetime(arena) {
-        var cOpts = lattice_context_options_v3()
-        cOpts.struct_size = MemoryLayout<lattice_context_options_v3>.size
+        var cOpts = lattice_context_options_v4()
+        cOpts.struct_size = MemoryLayout<lattice_context_options_v4>.size
         if let q = options.query, !q.isEmpty {
             let (ptr, len) = arena.allocUTF8Bytes(q)
             cOpts.query_text = ptr
@@ -602,6 +602,19 @@ func runRetrieveContext(
         if let rprop = options.rerankProperty, !rprop.isEmpty {
             cOpts.rerank_property = arena.allocCString(rprop)
         }
+        if let ws = options.windowStartMilliseconds {
+            cOpts.has_window_start = true
+            cOpts.window_start_ms = ws
+        }
+        if let we = options.windowEndMilliseconds {
+            cOpts.has_window_end = true
+            cOpts.window_end_ms = we
+        }
+        cOpts.window_strict = options.windowStrict
+        if let fprop = options.filterProperty, !fprop.isEmpty {
+            cOpts.filter_property = arena.allocCString(fprop)
+            cOpts.filter_value = arena.makeValue(options.filterValue ?? .null)
+        }
 
         var resPtr: OpaquePointer?
         let rc: lattice_error = options.seeds.withUnsafeBufferPointer { seedsBuf in
@@ -609,9 +622,9 @@ func runRetrieveContext(
             cOpts.seed_count = seedsBuf.count
             return withUnsafePointer(to: &cOpts) { optsPtr in
                 if isTxn {
-                    return lattice_retrieve_context_txn_v3(handle, optsPtr, &resPtr)
+                    return lattice_retrieve_context_txn_v4(handle, optsPtr, &resPtr)
                 } else {
-                    return lattice_retrieve_context_v3(handle, optsPtr, &resPtr)
+                    return lattice_retrieve_context_v4(handle, optsPtr, &resPtr)
                 }
             }
         }
