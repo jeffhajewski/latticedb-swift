@@ -753,6 +753,111 @@ public struct IndexStats: Sendable, Equatable {
     public let durationNanoseconds: UInt64
 }
 
+/// Options for multi-level Leiden community hierarchy materialization (`Database.refreshHierarchy`).
+public struct HierarchyOptions: Sendable, Equatable {
+    public var levels: UInt8
+    public var baseResolution: Double
+    public var resolutionScale: Double
+    public var label: String?
+    public var relationshipType: String?
+    public var summaryMaxEntities: UInt32
+    public var incremental: Bool
+
+    public init(
+        levels: UInt8 = 2,
+        baseResolution: Double = 1.0,
+        resolutionScale: Double = 0.35,
+        label: String? = nil,
+        relationshipType: String? = nil,
+        summaryMaxEntities: UInt32 = 8,
+        incremental: Bool = true
+    ) {
+        self.levels = levels
+        self.baseResolution = baseResolution
+        self.resolutionScale = resolutionScale
+        self.label = label
+        self.relationshipType = relationshipType
+        self.summaryMaxEntities = summaryMaxEntities
+        self.incremental = incremental
+    }
+}
+
+/// Summary statistics returned by `Database.refreshHierarchy`.
+public struct HierarchyStats: Sendable, Equatable {
+    public let levelsBuilt: UInt32
+    public let communitiesCreated: UInt32
+    public let communitiesUpdated: UInt32
+    public let communitiesUnchanged: UInt32
+    public let communitiesRemoved: UInt32
+    public let modularity: Double
+
+    public init(
+        levelsBuilt: UInt32,
+        communitiesCreated: UInt32,
+        communitiesUpdated: UInt32,
+        communitiesUnchanged: UInt32,
+        communitiesRemoved: UInt32,
+        modularity: Double
+    ) {
+        self.levelsBuilt = levelsBuilt
+        self.communitiesCreated = communitiesCreated
+        self.communitiesUpdated = communitiesUpdated
+        self.communitiesUnchanged = communitiesUnchanged
+        self.communitiesRemoved = communitiesRemoved
+        self.modularity = modularity
+    }
+}
+
+/// Verified metadata of an `LSD1` binary snapshot delta (`Database.snapshotInspectDelta`).
+public struct SnapshotDeltaInfo: Sendable, Equatable {
+    public let isEncrypted: Bool
+    public let isBootstrap: Bool
+    public let headerSize: UInt32
+    public let blockSize: UInt32
+    public let baseBlocks: UInt32
+    public let targetBlocks: UInt32
+    public let changedBlocks: UInt32
+    public let unchangedBlocks: UInt32
+    public let databaseIDHex: String
+    public let deltaBytes: UInt64
+    public let targetFileBytes: UInt64
+    public let expectedTargetCRC32C: UInt32
+    public let deltaCRC32C: UInt32
+    public let savingsRatio: Double
+
+    public init(
+        isEncrypted: Bool,
+        isBootstrap: Bool,
+        headerSize: UInt32,
+        blockSize: UInt32,
+        baseBlocks: UInt32,
+        targetBlocks: UInt32,
+        changedBlocks: UInt32,
+        unchangedBlocks: UInt32,
+        databaseIDHex: String,
+        deltaBytes: UInt64,
+        targetFileBytes: UInt64,
+        expectedTargetCRC32C: UInt32,
+        deltaCRC32C: UInt32,
+        savingsRatio: Double
+    ) {
+        self.isEncrypted = isEncrypted
+        self.isBootstrap = isBootstrap
+        self.headerSize = headerSize
+        self.blockSize = blockSize
+        self.baseBlocks = baseBlocks
+        self.targetBlocks = targetBlocks
+        self.changedBlocks = changedBlocks
+        self.unchangedBlocks = unchangedBlocks
+        self.databaseIDHex = databaseIDHex
+        self.deltaBytes = deltaBytes
+        self.targetFileBytes = targetFileBytes
+        self.expectedTargetCRC32C = expectedTargetCRC32C
+        self.deltaCRC32C = deltaCRC32C
+        self.savingsRatio = savingsRatio
+    }
+}
+
 /// Microsecond latency histogram summary inside `DatabaseMetrics`.
 public struct LatencyHistogramMetrics: Codable, Sendable, Equatable {
     public let count: UInt64

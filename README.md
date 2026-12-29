@@ -15,8 +15,8 @@ Instead of stitching together SQLite + a vector store + a full-text engine + cus
 - **Property Graph** — labeled nodes, typed relationships, ordered indexes, multi-hop traversals (`*1..5`, `shortestPath`), and point-in-time temporal queries (`MATCH ... AS OF`).
 - **Vector Search & On-Device Embeddings** — native HNSW similarity search (`<=>`) plus a built-in GGUF BERT embedding and cross-encoder reranking engine accelerated by Apple `Accelerate` AMX and `Metal` GPU.
 - **Full-Text Search** — BM25 lexical ranking, phrases, prefixes, and typo-tolerant fuzzy search (`@@`).
-- **GraphRAG & Agent Primitives** — one-call Personalized PageRank context retrieval, CSR graph analytics (`CALL algo.pageRank()`, `CALL algo.leiden()`), temporal relationship supersession, provenance closure invalidation, microsecond Copy-on-Write branching (`fork` / `diff` / `mergeFork`), entity resolution, and durable event streams.
-- **Zero-Dependency On-Disk Encryption** — full-database `XChaCha20-Poly1305` AEAD encryption at rest covering `.ltdb` pages, `-wal` frames, journals, and hot backups (`OpenOptions(encryptionKey: ...)`).
+- **GraphRAG & Agent Primitives** — one-call Personalized PageRank + hierarchical Global GraphRAG (`refreshHierarchy`, `CALL algo.hierarchy.refresh()`), CSR graph analytics (`CALL algo.pageRank()`, `CALL algo.leiden()`), temporal relationship supersession, provenance closure invalidation, microsecond Copy-on-Write branching (`fork` / `diff` / `mergeFork`), entity resolution, and durable event streams.
+- **Zero-Dependency On-Disk Encryption & Zero-Knowledge Deltas** — full-database `XChaCha20-Poly1305` AEAD encryption at rest covering `.ltdb` pages, `-wal` frames, journals, and hot backups (`OpenOptions(encryptionKey: ...)`), plus incremental `LSM1` / `LSD1` binary page deltas (`snapshotManifest`, `snapshotDiff`, `snapshotApplyBytes`) that sync encrypted vaults without exposing the encryption key.
 
 ## What is `latticedb-swift`?
 

@@ -732,6 +732,99 @@ struct LatticeDBTests {
         #expect((leiden.rows[0]["n"]?.intValue ?? 0) >= 3)
     }
 
+    @Test("Global GraphRAG hierarchical Leiden communities and zero-knowledge encrypted snapshot deltas")
+    func communityHierarchyAndSnapshotDeltas() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("latticedb-025-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let vaultPath = tmpDir.appendingPathComponent("vault.ltdb").path
+        let restoredPath = tmpDir.appendingPathComponent("vault-restored.ltdb").path
+        let secret = "swift-025-zero-knowledge-delta-key-256bit!"
+
+        let db = try Database.open(
+            path: vaultPath,
+            options: OpenOptions(create: true, encryptionKey: secret)
+        )
+        defer { try? db.close() }
+
+        try db.createNodeFTSIndex(label: "Service", property: "description")
+
+        try db.write { txn in
+            let ids = try txn.batchInsertNodes([
+                NodeSpec(labels: ["Service"], properties: ["name": "AuthService", "description": "OAuth2 login and JWT tokens"]),
+                NodeSpec(labels: ["Service"], properties: ["name": "TokenValidator", "description": "Ed25519 signature verification"]),
+                NodeSpec(labels: ["Service"], properties: ["name": "SessionStore", "description": "Sliding session expiry cache"]),
+                NodeSpec(labels: ["Service"], properties: ["name": "PaymentGateway", "description": "Card tokenization and charges"]),
+                NodeSpec(labels: ["Service"], properties: ["name": "LedgerEngine", "description": "Double-entry settlement ledger"]),
+                NodeSpec(labels: ["Service"], properties: ["name": "InvoiceMailer", "description": "PDF receipts and billing webhooks"]),
+            ])
+            _ = try txn.batchInsertEdges([
+                EdgeSpec(from: ids[0], to: ids[1], type: "CALLS"),
+                EdgeSpec(from: ids[1], to: ids[2], type: "CALLS"),
+                EdgeSpec(from: ids[0], to: ids[2], type: "CALLS"),
+                EdgeSpec(from: ids[3], to: ids[4], type: "CALLS"),
+                EdgeSpec(from: ids[4], to: ids[5], type: "CALLS"),
+                EdgeSpec(from: ids[3], to: ids[5], type: "CALLS"),
+            ])
+        }
+
+        let hStats1 = try db.refreshHierarchy(options: HierarchyOptions(levels: 2))
+        #expect(hStats1.levelsBuilt >= 1)
+        #expect(hStats1.communitiesCreated >= 2)
+
+        let dirtyRows = try db.query("CALL algo.hierarchy.dirty() YIELD nodeId, communityKey RETURN nodeId, communityKey")
+        #expect(dirtyRows.count >= 2)
+        if let firstCommID = dirtyRows.rows.first?["nodeId"]?.intValue.map({ NodeID(bitPattern: $0) }) {
+            try db.setCommunitySummary(
+                communityNodeID: firstCommID,
+                summary: "Authentication & Identity Subsystem: OAuth2 login, Ed25519 JWT verification, and session lifecycle."
+            )
+        }
+
+        let globalCtx = try db.retrieveContext(
+            options: ContextOptions(
+                query: "Identity Subsystem JWT verification",
+                maxNodes: 6,
+                maxTokens: 1000
+            )
+        )
+        #expect(globalCtx.text.contains("Global Community Themes"))
+        #expect(globalCtx.text.contains("Authentication & Identity Subsystem"))
+
+        // Export zero-knowledge LSM1 manifest from live encrypted vault and save v1 disk bytes
+        let manifestV1 = try db.snapshotManifest()
+        #expect(manifestV1.count >= 48)
+        let v1CipherBytes = try Data(contentsOf: URL(fileURLWithPath: vaultPath))
+        #expect(String(decoding: v1CipherBytes.prefix(4), as: UTF8.self) == "LENC")
+
+        // Mutate one node and export incremental LSD1 delta
+        try db.write { txn in
+            _ = try txn.createNode(labels: ["Service"], properties: ["name": "FraudScorer", "description": "Real-time charge risk scoring"])
+        }
+        let delta = try db.snapshotDiff(baseManifest: manifestV1)
+        let info = try Database.snapshotInspectDelta(delta)
+        #expect(info.isEncrypted == true)
+        #expect(info.isBootstrap == false)
+        #expect(info.changedBlocks > 0)
+        #expect(info.changedBlocks < info.targetBlocks)
+        #expect(info.databaseIDHex.count == 32)
+
+        // Apply delta in zero-knowledge mode (without secret!) onto v1 ciphertext bytes
+        let patchedCipherBytes = try Database.snapshotApplyBytes(deltaBytes: delta, baseBytes: v1CipherBytes)
+        try patchedCipherBytes.write(to: URL(fileURLWithPath: restoredPath))
+
+        let restoredDB = try Database.open(
+            path: restoredPath,
+            options: OpenOptions(create: false, readOnly: true, lock: false, encryptionKey: secret)
+        )
+        defer { try? restoredDB.close() }
+        let check = try restoredDB.query("MATCH (s:Service {name: 'FraudScorer'}) RETURN s.description AS d")
+        #expect(check.count == 1)
+        #expect(check.rows[0]["d"] == .string("Real-time charge risk scoring"))
+    }
+
     private static func writeSyntheticBertGGUF(to url: URL) throws {
         let vocab = [
             "[PAD]",

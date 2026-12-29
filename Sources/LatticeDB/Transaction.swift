@@ -731,6 +731,19 @@ public final class Transaction {
         )
     }
 
+    /// Attaches a custom thematic summary to a `:Community` node inside this write transaction,
+    /// clearing `dirty = false` and recording `summarized_at`.
+    public func setCommunitySummary(communityNodeID: NodeID, summary: String) throws {
+        let h = try requireOpen()
+        let utf8 = Array(summary.utf8)
+        try utf8.withUnsafeBytes { raw in
+            let ptr = utf8.isEmpty ? nil : raw.baseAddress?.assumingMemoryBound(to: CChar.self)
+            try checkLatticeError(
+                lattice_set_community_summary_txn(h, communityNodeID, ptr, utf8.count)
+            )
+        }
+    }
+
     // MARK: - Durable Streams
 
     public func publishStream(

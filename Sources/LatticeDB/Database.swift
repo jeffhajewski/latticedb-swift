@@ -898,6 +898,186 @@ public final class Database: @unchecked Sendable {
         try checkLatticeError(lattice_query_cache_stats(h, &entries, &hits, &misses))
         return (entries, hits, misses)
     }
+
+    // MARK: - Global GraphRAG Multi-Level Leiden Community Hierarchy
+
+    /// Materializes or incrementally refreshes the multi-level Leiden `:Community` hierarchy.
+    /// Unchanged communities preserve custom summaries and `dirty = false`; `retrieveContext`
+    /// automatically blends Global `:Community` themes with Local PPR neighborhoods.
+    @discardableResult
+    public func refreshHierarchy(options: HierarchyOptions = HierarchyOptions()) throws -> HierarchyStats {
+        let h = try requireHandle()
+        let arena = CValueArena()
+        return try withExtendedLifetime(arena) {
+            var cOpts = lattice_hierarchy_options()
+            cOpts.struct_size = MemoryLayout<lattice_hierarchy_options>.size
+            cOpts.levels = options.levels
+            cOpts.base_resolution = options.baseResolution
+            cOpts.resolution_scale = options.resolutionScale
+            if let lbl = options.label, !lbl.isEmpty {
+                cOpts.label = arena.allocCString(lbl)
+            }
+            if let rel = options.relationshipType, !rel.isEmpty {
+                cOpts.relationship_type = arena.allocCString(rel)
+            }
+            cOpts.summary_max_entities = options.summaryMaxEntities
+            cOpts.disable_incremental = !options.incremental
+
+            var cStats = lattice_hierarchy_stats()
+            try withUnsafePointer(to: &cOpts) { optsPtr in
+                try checkLatticeError(lattice_refresh_hierarchy(h, optsPtr, &cStats))
+            }
+            return HierarchyStats(
+                levelsBuilt: cStats.levels_built,
+                communitiesCreated: cStats.communities_created,
+                communitiesUpdated: cStats.communities_updated,
+                communitiesUnchanged: cStats.communities_unchanged,
+                communitiesRemoved: cStats.communities_removed,
+                modularity: cStats.modularity
+            )
+        }
+    }
+
+    /// Attaches a custom (e.g. LLM-generated) thematic summary to a `:Community` node,
+    /// clearing `dirty = false` and recording `summarized_at`.
+    public func setCommunitySummary(communityNodeID: NodeID, summary: String) throws {
+        let h = try requireHandle()
+        let utf8 = Array(summary.utf8)
+        try utf8.withUnsafeBytes { raw in
+            let ptr = utf8.isEmpty ? nil : raw.baseAddress?.assumingMemoryBound(to: CChar.self)
+            try checkLatticeError(
+                lattice_set_community_summary(h, communityNodeID, ptr, utf8.count)
+            )
+        }
+    }
+
+    // MARK: - Incremental Encrypted & Plaintext Snapshot Page Deltas (LSM1 / LSD1)
+
+    /// Exports an `LSM1` block-digest manifest for this database (preserving zero-knowledge `LENC`
+    /// ciphertext blocks when encrypted at rest).
+    public func snapshotManifest() throws -> Data {
+        let h = try requireHandle()
+        var outPtr: UnsafeMutablePointer<UInt8>?
+        var outLen: Int = 0
+        try checkLatticeError(lattice_database_snapshot_manifest(h, &outPtr, &outLen))
+        guard let ptr = outPtr, outLen > 0 else { return Data() }
+        defer { lattice_free_bytes(ptr, outLen) }
+        return Data(bytes: ptr, count: outLen)
+    }
+
+    /// Exports an `LSD1` incremental binary delta for this database relative to `baseManifest`
+    /// (pass `nil` for a self-contained bootstrap delta).
+    public func snapshotDiff(baseManifest: Data? = nil) throws -> Data {
+        let h = try requireHandle()
+        var outPtr: UnsafeMutablePointer<UInt8>?
+        var outLen: Int = 0
+        if let base = baseManifest, !base.isEmpty {
+            try base.withUnsafeBytes { baseRaw in
+                let basePtr = baseRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                try checkLatticeError(
+                    lattice_database_snapshot_diff(h, basePtr, base.count, &outPtr, &outLen)
+                )
+            }
+        } else {
+            try checkLatticeError(
+                lattice_database_snapshot_diff(h, nil, 0, &outPtr, &outLen)
+            )
+        }
+        guard let ptr = outPtr, outLen > 0 else { return Data() }
+        defer { lattice_free_bytes(ptr, outLen) }
+        return Data(bytes: ptr, count: outLen)
+    }
+
+    /// Builds an `LSM1` block-digest manifest from `.ltdb` or `LENC` vault bytes without requiring the encryption key.
+    public static func snapshotManifestBytes(_ databaseBytes: Data) throws -> Data {
+        var outPtr: UnsafeMutablePointer<UInt8>?
+        var outLen: Int = 0
+        try databaseBytes.withUnsafeBytes { raw in
+            let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            try checkLatticeError(
+                lattice_snapshot_manifest_bytes(ptr, databaseBytes.count, &outPtr, &outLen)
+            )
+        }
+        guard let ptr = outPtr, outLen > 0 else { return Data() }
+        defer { lattice_free_bytes(ptr, outLen) }
+        return Data(bytes: ptr, count: outLen)
+    }
+
+    /// Computes an `LSD1` binary delta between `baseManifest` (`nil` for bootstrap) and `targetBytes`.
+    public static func snapshotDiffBytes(targetBytes: Data, baseManifest: Data? = nil) throws -> Data {
+        var outPtr: UnsafeMutablePointer<UInt8>?
+        var outLen: Int = 0
+        try targetBytes.withUnsafeBytes { targetRaw in
+            let targetPtr = targetRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            if let base = baseManifest, !base.isEmpty {
+                try base.withUnsafeBytes { baseRaw in
+                    let basePtr = baseRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                    try checkLatticeError(
+                        lattice_snapshot_diff_bytes(basePtr, base.count, targetPtr, targetBytes.count, &outPtr, &outLen)
+                    )
+                }
+            } else {
+                try checkLatticeError(
+                    lattice_snapshot_diff_bytes(nil, 0, targetPtr, targetBytes.count, &outPtr, &outLen)
+                )
+            }
+        }
+        guard let ptr = outPtr, outLen > 0 else { return Data() }
+        defer { lattice_free_bytes(ptr, outLen) }
+        return Data(bytes: ptr, count: outLen)
+    }
+
+    /// Applies an `LSD1` binary delta onto `baseBytes` (`nil` for bootstrap deltas) and verifies the target `CRC32C` byte-for-byte.
+    public static func snapshotApplyBytes(deltaBytes: Data, baseBytes: Data? = nil) throws -> Data {
+        var outPtr: UnsafeMutablePointer<UInt8>?
+        var outLen: Int = 0
+        try deltaBytes.withUnsafeBytes { deltaRaw in
+            let deltaPtr = deltaRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            if let base = baseBytes, !base.isEmpty {
+                try base.withUnsafeBytes { baseRaw in
+                    let basePtr = baseRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                    try checkLatticeError(
+                        lattice_snapshot_apply_bytes(basePtr, base.count, deltaPtr, deltaBytes.count, &outPtr, &outLen)
+                    )
+                }
+            } else {
+                try checkLatticeError(
+                    lattice_snapshot_apply_bytes(nil, 0, deltaPtr, deltaBytes.count, &outPtr, &outLen)
+                )
+            }
+        }
+        guard let ptr = outPtr, outLen > 0 else { return Data() }
+        defer { lattice_free_bytes(ptr, outLen) }
+        return Data(bytes: ptr, count: outLen)
+    }
+
+    /// Inspects and verifies an `LSD1` binary delta buffer.
+    public static func snapshotInspectDelta(_ deltaBytes: Data) throws -> SnapshotDeltaInfo {
+        var cInfo = lattice_snapshot_delta_info()
+        try deltaBytes.withUnsafeBytes { raw in
+            let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            try checkLatticeError(lattice_snapshot_inspect_delta(ptr, deltaBytes.count, &cInfo))
+        }
+        let idHex = withUnsafeBytes(of: cInfo.db_id) { raw in
+            raw.map { String(format: "%02x", $0) }.joined()
+        }
+        return SnapshotDeltaInfo(
+            isEncrypted: cInfo.is_encrypted,
+            isBootstrap: cInfo.is_bootstrap,
+            headerSize: cInfo.header_size,
+            blockSize: cInfo.block_size,
+            baseBlocks: cInfo.base_blocks,
+            targetBlocks: cInfo.target_blocks,
+            changedBlocks: cInfo.changed_blocks,
+            unchangedBlocks: cInfo.unchanged_blocks,
+            databaseIDHex: idHex,
+            deltaBytes: cInfo.delta_bytes,
+            targetFileBytes: cInfo.target_file_bytes,
+            expectedTargetCRC32C: cInfo.expected_target_crc32c,
+            deltaCRC32C: cInfo.delta_crc32c,
+            savingsRatio: cInfo.savings_ratio
+        )
+    }
 }
 
 /// Embedded `lattice` CLI runner (`info`, `query`, `models`, `embed`, `mcp`, `studio`, etc.).
