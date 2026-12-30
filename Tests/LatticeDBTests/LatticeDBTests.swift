@@ -6,7 +6,7 @@ import Testing
 struct LatticeDBTests {
     @Test("CRUD, Cypher packed queries, nested properties, and serialization round-trip")
     func crudCypherAndSerialize() throws {
-        #expect(Database.version == "0.24.0")
+        #expect(Database.version == "0.25.0")
         let db = try Database.inMemory()
         defer { try? db.close() }
 
@@ -949,5 +949,44 @@ struct LatticeDBTests {
         var full = hdr
         full.append(tensorData)
         try full.write(to: url)
+    }
+
+    @Test("Zero-copy 16B Spans, BLAKE3 blob deduplication, subspan FTS, Cypher text(), and blobsGC")
+    func spansAndBlobsDeduplicationSubspanFTSAndGC() throws {
+        let db = try Database.inMemory()
+        defer { try? db.close() }
+
+        try db.createNodeFTSIndex(label: "Symbol", property: "body")
+
+        let source = "pub fn alphaHelper() -> u32 { return 42; }\npub fn betaCompute() -> u32 { return alphaHelper() + 7; }\n"
+        var fileSpan = Span(blobID: 0, length: 0)
+        var betaSpan = Span(blobID: 0, length: 0)
+
+        try db.write { txn in
+            fileSpan = try txn.putTextBlob(source)
+            let dupSpan = try txn.putTextBlob(source)
+            #expect(fileSpan.blobID == dupSpan.blobID)
+
+            let betaStart = UInt32(source.range(of: "pub fn betaCompute")!.lowerBound.utf16Offset(in: source))
+            let betaLen = UInt32(source.utf8.count) - betaStart
+            betaSpan = fileSpan.slice(offset: betaStart, length: betaLen)
+
+            let fileNode = try txn.createNode(labels: ["File"], properties: ["path": "lib.zig", "content": .span(fileSpan)])
+            let symNode = try txn.createNode(labels: ["Symbol"], properties: ["name": "betaCompute", "body": .span(betaSpan)])
+            _ = try txn.createEdge(from: fileNode.id, to: symNode.id, type: "DEFINES")
+        }
+
+        #expect(try db.readSpanText(betaSpan).hasPrefix("pub fn betaCompute()"))
+        let ftsHits = try db.ftsSearch(label: "Symbol", property: "body", query: "alphaHelper", limit: 5)
+        #expect(ftsHits.count == 1)
+
+        let cypher = try db.query("MATCH (s:Symbol) RETURN s.name AS name, text(s.body) AS code, byte_size(s.body) AS sz")
+        #expect(cypher.rows.count == 1)
+        #expect(cypher.rows[0]["name"]?.stringValue == "betaCompute")
+        #expect(cypher.rows[0]["code"]?.stringValue?.contains("betaCompute") == true)
+        #expect(cypher.rows[0]["sz"]?.intValue == Int64(betaSpan.length))
+
+        let gc = try db.blobsGC()
+        #expect(gc.chunksCompacted == 0)
     }
 }

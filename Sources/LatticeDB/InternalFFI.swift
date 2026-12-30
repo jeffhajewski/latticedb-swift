@@ -168,6 +168,13 @@ final class CValueArena {
                 }
             }
             cVal.data.map_val = mapPtr
+        case let .span(sp):
+            cVal.type = LATTICE_VALUE_SPAN
+            cVal.data.span_val = lattice_span(
+                blob_id: sp.blobID,
+                offset: sp.offset,
+                length: sp.length
+            )
         }
         return cVal
     }
@@ -235,6 +242,9 @@ func decodeLatticeValue(_ cVal: lattice_value) -> PropertyValue {
             out[key] = decodeLatticeValue(entry.value)
         }
         return .map(out)
+    case LATTICE_VALUE_SPAN:
+        let sp = cVal.data.span_val
+        return .span(Span(blobID: sp.blob_id, offset: sp.offset, length: sp.length))
     default:
         return .null
     }

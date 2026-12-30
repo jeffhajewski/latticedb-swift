@@ -439,7 +439,17 @@ public final class AutoEmbedder: @unchecked Sendable {
                 guard labels.contains(label) else { continue }
                 var parts: [String] = []
                 for prop in sourceProperties {
-                    if let text = try txn.getProperty(nodeID: id, key: prop)?.stringValue,
+                    guard let propVal = try txn.getProperty(nodeID: id, key: prop) else { continue }
+                    let resolvedText: String?
+                    switch propVal {
+                    case let .string(s):
+                        resolvedText = s
+                    case let .span(sp):
+                        resolvedText = try? txn.readSpanText(sp)
+                    default:
+                        resolvedText = nil
+                    }
+                    if let text = resolvedText,
                        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     {
                         parts.append(text)

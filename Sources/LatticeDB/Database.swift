@@ -10,7 +10,7 @@ public final class Database: @unchecked Sendable {
 
     /// Returns the native LatticeDB engine version string.
     public static var version: String {
-        guard let ptr = lattice_version() else { return "0.24.0" }
+        guard let ptr = lattice_version() else { return "0.25.0" }
         return String(cString: ptr)
     }
 
@@ -1077,6 +1077,49 @@ public final class Database: @unchecked Sendable {
             deltaCRC32C: cInfo.delta_crc32c,
             savingsRatio: cInfo.savings_ratio
         )
+    }
+
+    // MARK: - Content-Addressed Blobs & Zero-Copy Spans
+
+    /// Streams `[offset .. offset + maxLength)` of `span` from a committed snapshot without loading untouched chunks.
+    public func readSpan(_ span: Span, offset: UInt32 = 0, maxLength: UInt32? = nil) throws -> Data {
+        let h = try requireHandle()
+        let clampedMax: UInt32
+        if let maxLen = maxLength {
+            clampedMax = maxLen
+        } else {
+            clampedMax = offset < span.length ? (span.length - offset) : 0
+        }
+        guard clampedMax > 0 else { return Data() }
+        var out = Data(count: Int(clampedMax))
+        var bytesRead: Int = 0
+        let cSpan = lattice_span(blob_id: span.blobID, offset: span.offset, length: span.length)
+        try out.withUnsafeMutableBytes { raw in
+            let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            try checkLatticeError(
+                lattice_span_read(h, nil, cSpan, offset, clampedMax, ptr, &bytesRead, nil)
+            )
+        }
+        if bytesRead < out.count {
+            out.removeSubrange(bytesRead ..< out.count)
+        }
+        return out
+    }
+
+    /// Streams `[offset .. offset + maxLength)` of `span` decoded as UTF-8 text.
+    public func readSpanText(_ span: Span, offset: UInt32 = 0, maxLength: UInt32? = nil) throws -> String {
+        let data = try readSpan(span, offset: offset, maxLength: maxLength)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Repacks fragmented (`< 50%` live) packed small-blob chunks without rewriting any graph node or edge records.
+    @discardableResult
+    public func blobsGC() throws -> BlobsGCStats {
+        let h = try requireHandle()
+        var compacted: UInt64 = 0
+        var reclaimed: UInt64 = 0
+        try checkLatticeError(lattice_blobs_gc(h, &compacted, &reclaimed))
+        return BlobsGCStats(chunksCompacted: compacted, bytesReclaimed: reclaimed)
     }
 }
 

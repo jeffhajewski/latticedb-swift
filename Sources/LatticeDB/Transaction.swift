@@ -796,4 +796,60 @@ public final class Transaction {
             }
         }
     }
+
+    // MARK: - Content-Addressed Blobs & Zero-Copy Spans
+
+    /// Stores raw bytes or UTF-8 text as an immutable, BLAKE3-deduplicated blob and returns a 16-byte `Span`.
+    public func putBlob(_ data: Data, isText: Bool = false) throws -> Span {
+        let h = try requireOpen()
+        var cSpan = lattice_span()
+        var sentinel: UInt8 = 0
+        if data.isEmpty {
+            try withUnsafePointer(to: &sentinel) { ptr in
+                try checkLatticeError(lattice_blob_put(h, ptr, 0, isText, &cSpan))
+            }
+        } else {
+            try data.withUnsafeBytes { raw in
+                let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                try checkLatticeError(lattice_blob_put(h, ptr, data.count, isText, &cSpan))
+            }
+        }
+        return Span(blobID: cSpan.blob_id, offset: cSpan.offset, length: cSpan.length)
+    }
+
+    /// Stores a UTF-8 `String` as an immutable, BLAKE3-deduplicated text blob and returns a 16-byte `Span`.
+    public func putTextBlob(_ text: String) throws -> Span {
+        try putBlob(Data(text.utf8), isText: true)
+    }
+
+    /// Reads `[offset .. offset + maxLength)` from `span` within this transaction (including staged uncommitted blobs).
+    public func readSpan(_ span: Span, offset: UInt32 = 0, maxLength: UInt32? = nil) throws -> Data {
+        let h = try requireOpen()
+        let clampedMax: UInt32
+        if let maxLen = maxLength {
+            clampedMax = maxLen
+        } else {
+            clampedMax = offset < span.length ? (span.length - offset) : 0
+        }
+        guard clampedMax > 0 else { return Data() }
+        var out = Data(count: Int(clampedMax))
+        var bytesRead: Int = 0
+        let cSpan = lattice_span(blob_id: span.blobID, offset: span.offset, length: span.length)
+        try out.withUnsafeMutableBytes { raw in
+            let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            try checkLatticeError(
+                lattice_span_read(nil, h, cSpan, offset, clampedMax, ptr, &bytesRead, nil)
+            )
+        }
+        if bytesRead < out.count {
+            out.removeSubrange(bytesRead ..< out.count)
+        }
+        return out
+    }
+
+    /// Reads `[offset .. offset + maxLength)` from `span` decoded as a UTF-8 `String`.
+    public func readSpanText(_ span: Span, offset: UInt32 = 0, maxLength: UInt32? = nil) throws -> String {
+        let data = try readSpan(span, offset: offset, maxLength: maxLength)
+        return String(decoding: data, as: UTF8.self)
+    }
 }

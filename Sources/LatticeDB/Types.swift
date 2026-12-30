@@ -3,6 +3,36 @@ import Foundation
 public typealias NodeID = UInt64
 public typealias EdgeID = UInt64
 
+/// 16-byte slice handle into an immutable, BLAKE3 content-addressed blob stored in the `BLOBS` B+Tree.
+public struct Span: Sendable, Equatable, Hashable, Codable {
+    public let blobID: UInt64
+    public let offset: UInt32
+    public let length: UInt32
+
+    public init(blobID: UInt64, offset: UInt32 = 0, length: UInt32) {
+        self.blobID = blobID
+        self.offset = offset
+        self.length = length
+    }
+
+    /// Derive a sub-slice `[subOffset .. subOffset + subLength)` within this span without copying bytes.
+    public func slice(offset subOffset: UInt32, length subLength: UInt32) -> Span {
+        precondition(UInt64(subOffset) + UInt64(subLength) <= UInt64(length), "Span.slice exceeds parent span bounds")
+        return Span(blobID: blobID, offset: offset + subOffset, length: subLength)
+    }
+}
+
+/// Statistics returned by `Database.blobsGC()`.
+public struct BlobsGCStats: Sendable, Equatable {
+    public let chunksCompacted: UInt64
+    public let bytesReclaimed: UInt64
+
+    public init(chunksCompacted: UInt64, bytesReclaimed: UInt64) {
+        self.chunksCompacted = chunksCompacted
+        self.bytesReclaimed = bytesReclaimed
+    }
+}
+
 /// Dynamically-typed property value stored on nodes, edges, query parameters, and result cells.
 public enum PropertyValue: Sendable, Equatable {
     case null
@@ -14,6 +44,7 @@ public enum PropertyValue: Sendable, Equatable {
     case vector([Float])
     case list([PropertyValue])
     case map([String: PropertyValue])
+    case span(Span)
 
     public var boolValue: Bool? {
         if case let .bool(v) = self { return v }
@@ -55,6 +86,11 @@ public enum PropertyValue: Sendable, Equatable {
 
     public var mapValue: [String: PropertyValue]? {
         if case let .map(v) = self { return v }
+        return nil
+    }
+
+    public var spanValue: Span? {
+        if case let .span(v) = self { return v }
         return nil
     }
 }

@@ -43,7 +43,7 @@ https://github.com/jeffhajewski/latticedb-swift.git
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0"),
+    .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.25.0"),
 ],
 targets: [
     .target(
@@ -339,7 +339,7 @@ LATTICE_LOCAL_XCFRAMEWORK=1 swift test # run the Swift 6 test suite locally
 Tagged SwiftPM binary releases are built and published automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 ```bash
-gh workflow run release.yml -R jeffhajewski/latticedb-swift -f version=0.24.0
+gh workflow run release.yml -R jeffhajewski/latticedb-swift -f version=0.25.0
 ```
 
 ## License
