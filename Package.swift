@@ -4,8 +4,8 @@ import PackageDescription
 
 // Automatically populated by `.github/workflows/release.yml` (via `scripts/update_package_manifest.py`)
 // when cutting a tagged SwiftPM binary release.
-let releaseURL = "https://github.com/jeffhajewski/latticedb-swift/releases/download/v0.24.0/LatticeDBCore.xcframework.zip"
-let releaseChecksum = "dc2e2004d53c03862d9615bc8e44705eae2b31810ff6a5ef428e062a2ab85a03"
+let releaseURL = "https://github.com/jeffhajewski/latticedb-swift/releases/download/v0.25.0/LatticeDBCore.xcframework.zip"
+let releaseChecksum = "99cf280821a8ee1392db388c266918385fafad02a7c8ff03ed6fa606634b2905"
 
 let useLocalXCFramework =
     ProcessInfo.processInfo.environment["LATTICE_LOCAL_XCFRAMEWORK"] == "1"
