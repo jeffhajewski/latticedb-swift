@@ -1062,3 +1062,38 @@ public struct DatabaseMetrics: Codable, Sendable, Equatable {
         case slowQueries = "slow_queries"
     }
 }
+
+/// Tokenization, Porter stemming, identifier splitting, and 3-byte trigram options
+/// when declaring a full-text search index.
+public struct FTSIndexOptions: Sendable, Equatable {
+    /// Enable Porter stemming (default: `true`).
+    public var stemming: Bool
+    /// Split `snake_case`, `camelCase`, `ACRONYMWord`, and multi-letter/digit tokens (default: `true`).
+    public var splitIdentifiers: Bool
+    /// Index 3-byte positionless substring trigrams + plain-term fallback (default: `false`).
+    public var trigrams: Bool
+    /// Filter common English stop words (default: `true`).
+    public var stopWords: Bool
+    /// Fold Latin accents, e.g. `café` -> `cafe` (default: `true`).
+    public var removeAccents: Bool
+
+    public init(
+        stemming: Bool = true,
+        splitIdentifiers: Bool = true,
+        trigrams: Bool = false,
+        stopWords: Bool = true,
+        removeAccents: Bool = true
+    ) {
+        self.stemming = stemming
+        self.splitIdentifiers = splitIdentifiers
+        self.trigrams = trigrams
+        self.stopWords = stopWords
+        self.removeAccents = removeAccents
+    }
+
+    /// Default analyzer profile (Porter stemming + `snake_case`/`camelCase` sub-tokens).
+    public static let `default` = FTSIndexOptions()
+
+    /// Code-search preset enabling 3-byte substring trigrams alongside identifier sub-tokens and stemming.
+    public static let code = FTSIndexOptions(trigrams: true)
+}

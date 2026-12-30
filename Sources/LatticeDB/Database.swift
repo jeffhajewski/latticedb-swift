@@ -231,11 +231,54 @@ public final class Database: @unchecked Sendable {
         }
     }
 
-    public func createNodeFTSIndex(label: String, property: String) throws {
+    public func createNodeFTSIndex(
+        label: String,
+        property: String,
+        options: FTSIndexOptions? = nil
+    ) throws {
         let h = try requireHandle()
         try label.withCString { cLabel in
             try property.withCString { cProp in
-                try checkLatticeError(lattice_node_fts_index_create(h, cLabel, cProp))
+                if let options {
+                    var cOpts = lattice_fts_index_options(
+                        use_stemming: options.stemming,
+                        split_identifiers: options.splitIdentifiers,
+                        trigrams: options.trigrams,
+                        remove_stop_words: options.stopWords,
+                        remove_accents: options.removeAccents
+                    )
+                    try checkLatticeError(
+                        lattice_node_fts_index_create_with_options(h, cLabel, cProp, &cOpts)
+                    )
+                } else {
+                    try checkLatticeError(lattice_node_fts_index_create(h, cLabel, cProp))
+                }
+            }
+        }
+    }
+
+    public func createEdgeFTSIndex(
+        edgeType: String,
+        property: String,
+        options: FTSIndexOptions? = nil
+    ) throws {
+        let h = try requireHandle()
+        try edgeType.withCString { cType in
+            try property.withCString { cProp in
+                if let options {
+                    var cOpts = lattice_fts_index_options(
+                        use_stemming: options.stemming,
+                        split_identifiers: options.splitIdentifiers,
+                        trigrams: options.trigrams,
+                        remove_stop_words: options.stopWords,
+                        remove_accents: options.removeAccents
+                    )
+                    try checkLatticeError(
+                        lattice_edge_fts_index_create_with_options(h, cType, cProp, &cOpts)
+                    )
+                } else {
+                    try checkLatticeError(lattice_edge_fts_index_create(h, cType, cProp))
+                }
             }
         }
     }

@@ -989,4 +989,36 @@ struct LatticeDBTests {
         let gc = try db.blobsGC()
         #expect(gc.chunksCompacted == 0)
     }
+
+    @Test("FTS identifier sub-tokenization, Porter stemming, and code trigrams")
+    func ftsIdentifiersStemmingAndTrigrams() throws {
+        let db = try Database.inMemory()
+        defer { try? db.close() }
+
+        try db.createNodeFTSIndex(label: "Symbol", property: "qname", options: .code)
+        try db.createNodeFTSIndex(label: "Symbol", property: "doc")
+
+        try db.write { txn in
+            _ = try txn.createNode(
+                labels: ["Symbol"],
+                properties: [
+                    "qname": "api_purchaseorder_2",
+                    "doc": "Validate and persist purchase orders"
+                ]
+            )
+            _ = try txn.createNode(
+                labels: ["Symbol"],
+                properties: [
+                    "qname": "cord_murder_helper",
+                    "doc": "Unrelated trigram collision distractor"
+                ]
+            )
+        }
+
+        let res = try db.query(
+            "MATCH (s:Symbol) WHERE s.qname @@ 'order' AND s.doc @@ 'purchasing' RETURN s.qname AS q"
+        )
+        #expect(res.rows.count == 1)
+        #expect(res.rows[0]["q"]?.stringValue == "api_purchaseorder_2")
+    }
 }
